@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "web-window",
+  "description": "Externally-opened clearnet URLs. No filesystem, no dialogs, no commands.",
+  "windows": [
+    "web"
+  ],
+  "permissions": [
+    "core:default"
+  ]
+}

@@ -1,0 +1,1839 @@
+// phinet-core/src/node.rs
+//! ΦNET Node — the full async network entity.
+
+use crate::{
+    board::MessageBoard,
+    cert::PhiCert,
+    crypto::StaticKeypair,
+    dht::{DhtStore, PeerInfo, RoutingTable},
+    error::{Error, Result},
+    hidden_service::HsManager,
+    pow::{solve_admission, AdmissionPoW},
+    session::Session,
+    store::SiteStore,
+    wire::Message,
+};
+use rand::{rngs::OsRng, RngCore};
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock, atomic::{AtomicU64, Ordering}},
+    time::Duration,
+};
+use tokio::sync::{mpsc, Mutex, RwLock as ARwLock};
+use tracing::warn;
+
+pub const PROTOCOL_VERSION: u32    = 2;
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const ROTATE_INTERVAL:   Duration = Duration::from_secs(3600);
+pub const PADDING_RATE_HZ:   f64      = 1.0;
+/// A peer that sends nothing (not even padding) for this many seconds is
+/// treated as dead and reaped. Padding is 1 Hz, so 30s is ~30 missed
+/// cells — comfortably past any transient hiccup, well under the minutes
+/// a half-open TCP link would otherwise linger.
+pub const STALE_PEER_SECS:   u64      = 90;
+
+/// How long an existing link may have been silent before a *duplicate*
+/// registration is allowed to replace it.
+///
+/// Deliberately far shorter than `STALE_PEER_SECS`, and deliberately not
+/// `sender.is_closed()`. A closed sender only means the writer task errored,
+/// which a half-open socket never does — so a peer that vanished without a
+/// TCP close looked permanently "connected" and every reconnection attempt
+/// was rejected as a duplicate, for the ~90s until the reaper caught it or
+/// forever if the reaper never ran. Padding is 1 Hz, so silence past a few
+/// seconds already means the link is not carrying anything.
+pub const DUP_LIVE_SECS:     u64      = 5;
+
+// ── Peer connection ───────────────────────────────────────────────────
+
+/// Decrements the live-link counter when the task owning a link's read half
+/// ends — including when that task is aborted by `PeerConn::close`, since
+/// dropping a future drops its locals.
+///
+/// The counter exists because the peer map cannot show this class of bug. It
+/// is keyed by node_id, so a displaced-but-still-running connection is
+/// invisible in it: the map says one link while two sockets are open. That
+/// gap was only ever visible from outside, by counting established sockets
+/// with `ss` and comparing against the `peers` command. Now the daemon can
+/// see it itself — `links` in the status reply should always equal `peers`,
+/// and a persistent excess means an orphan.
+pub(super) struct LinkCountGuard(pub(super) Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for LinkCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Releases a connection slot when the connection task ends — however it
+/// ends. A limit that only decrements on the happy path is a limit that
+/// eventually refuses everyone.
+struct ConnSlot {
+    node: Arc<PhiNode>,
+    ip:   std::net::IpAddr,
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        self.node.dos.lock().unwrap().release_connection(self.ip);
+    }
+}
+
+/// Per-circuit send queues for one peer link, and the policy that picks
+/// between them.
+///
+/// The queues exist because scheduling needs somewhere to choose *from*. With
+/// a single channel there's nothing to decide: cells leave in the order they
+/// arrived, which silently prefers whoever sends most.
+pub struct CellQueues {
+    inner:  std::sync::Mutex<CellQueuesInner>,
+    notify: tokio::sync::Notify,
+}
+
+struct CellQueuesInner {
+    /// Unsealed messages. They must stay unsealed until the writer takes
+    /// them: the link session seals with a monotonic nonce counter, so the
+    /// order frames are *sealed* in is the order the receiver will try to
+    /// open them in. Sealing at enqueue and then reordering hands the peer
+    /// frames whose nonces run backwards, and it drops every one of them.
+    ///
+    /// So the scheduler reorders messages; sealing happens once, at the
+    /// write, in whatever order the scheduler settled on.
+    q:     HashMap<u32, std::collections::VecDeque<Message>>,
+    sched: crate::circuit_sched::EwmaScheduler,
+}
+
+impl Default for CellQueues {
+    fn default() -> Self { Self::new() }
+}
+
+impl CellQueues {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(CellQueuesInner {
+                q: HashMap::new(),
+                sched: crate::circuit_sched::EwmaScheduler::new(),
+            }),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Queue a message for a circuit. Sealed later, by the writer.
+    pub fn push(&self, cid: u32, msg: Message) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.q.entry(cid).or_default().push_back(msg);
+        }
+        self.notify.notify_one();
+    }
+
+    /// Take the next frame: the quietest circuit that has something waiting.
+    ///
+    /// Within a circuit the queue is strictly FIFO — cells on a circuit are a
+    /// stream, and reordering them makes the far end decrypt garbage. Only
+    /// the choice *between* circuits is scheduled.
+    pub fn pop_next(&self) -> Option<(u32, Message)> {
+        let mut g = self.inner.lock().unwrap();
+        let ready: Vec<u32> = g.q.iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, _)| *k)
+            .collect();
+        if ready.is_empty() { return None; }
+        let now = std::time::Instant::now();
+        let cid = g.sched.next(&ready, now)?;
+        let msg = g.q.get_mut(&cid).and_then(|v| v.pop_front())?;
+        g.sched.note_sent(cid, 1, now);
+        if g.q.get(&cid).map(|v| v.is_empty()).unwrap_or(false) {
+            g.q.remove(&cid);
+        }
+        Some((cid, msg))
+    }
+
+    pub async fn wait(&self) { self.notify.notified().await; }
+
+    pub fn forget(&self, cid: u32) {
+        let mut g = self.inner.lock().unwrap();
+        g.q.remove(&cid);
+        g.sched.forget(cid);
+    }
+}
+
+pub struct PeerConn {
+    pub info:    PeerInfo,
+    sender:      mpsc::Sender<Vec<u8>>,
+    pub session: Arc<Session>,
+    /// Unix seconds of the last cell received from this peer. Because
+    /// peers exchange padding at `PADDING_RATE_HZ`, a live link refreshes
+    /// this every second; a peer that vanishes (e.g. hard power-off,
+    /// where TCP never signals close) goes silent and is reaped by the
+    /// liveness loop. Without this a dead half-open link lingers in the
+    /// peer table and pollutes the consensus snapshot as a ghost.
+    last_seen:   AtomicU64,
+    /// The address this peer actually connected from, as opposed to the one
+    /// it advertises in `info.host`. Rate limiting has to use the real
+    /// socket: a flooder can put anything it likes in its own peer info.
+    /// `None` for links we dialled out to, which we chose and don't limit.
+    pub remote_ip: Option<std::net::IpAddr>,
+    /// Circuit cells waiting to go out on this link, scheduled rather than
+    /// queued FIFO. See `circuit_sched`.
+    pub queues: Arc<CellQueues>,
+    /// Handles for the reader/writer/padding tasks that own this link's
+    /// socket halves.
+    ///
+    /// Without these there is no way to close a link. Removing the entry from
+    /// `Node.peers` is bookkeeping only: the reader still holds the read half,
+    /// the writer still holds the write half and the receiver, and the padding
+    /// task holds an `Arc<PeerConn>` and loops forever ignoring send errors —
+    /// so the socket stays open and 1 Hz padding keeps flowing to a peer we no
+    /// longer believe we are connected to. The remote therefore never sees the
+    /// link go silent, never reaps it, and rejects every redial we make as a
+    /// duplicate. See `close`.
+    tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl PeerConn {
+    /// Register a task that owns part of this link, so `close` can stop it.
+    pub fn attach_task(&self, h: tokio::task::JoinHandle<()>) {
+        self.tasks.lock().unwrap().push(h);
+    }
+
+    /// Move the task handles out of this PeerConn.
+    ///
+    /// Used where a PeerConn is rebuilt around the same socket (cert
+    /// rotation): the handles must travel with the link, or the new entry
+    /// cannot close it and the old Arc takes the only means of doing so
+    /// with it when it drops.
+    pub fn take_tasks(&self) -> Vec<tokio::task::JoinHandle<()>> {
+        std::mem::take(&mut *self.tasks.lock().unwrap())
+    }
+
+    /// Tear the link down for real.
+    ///
+    /// Aborting the reader and writer drops the socket halves, which closes
+    /// the TCP connection, which makes the peer see EOF and drop its own
+    /// entry. Anything that evicts a peer from the map must call this, or it
+    /// leaves an orphan: a live socket owned by no map entry, still padding,
+    /// keeping the remote convinced of a link this side has forgotten.
+    pub fn close(&self) {
+        for h in self.tasks.lock().unwrap().drain(..) {
+            h.abort();
+        }
+    }
+    /// Mark the peer as heard-from just now.
+    pub fn touch(&self) {
+        self.last_seen.store(crate::com::now_secs(), Ordering::Relaxed);
+    }
+    /// Seconds since we last received anything from this peer.
+    pub fn idle_secs(&self, now: u64) -> u64 {
+        now.saturating_sub(self.last_seen.load(Ordering::Relaxed))
+    }
+    pub async fn send_msg(&self, msg: &Message) -> Result<()> {
+        // Serialize + fragment into fixed-size link cells (see
+        // wire::LINK_CELL). The read side is wire::recv_session, which
+        // reassembles symmetrically. All cells of this message are one
+        // contiguous buffer so they can't interleave with another
+        // message's cells on the connection writer.
+        let frame = crate::wire::frame_message(&self.session, msg)?;
+        self.sender.send(frame).await.map_err(|_| Error::Closed)
+    }
+
+    /// Best-effort send: drop the frame if this link's queue is full rather
+    /// than parking the caller.
+    ///
+    /// `send_msg` awaits on a bounded (256) channel, and `dispatch` is awaited
+    /// inline in the reader loop — so a broadcast that blocks on ONE congested
+    /// link stalls the reader for a DIFFERENT peer. That peer's `last_seen`
+    /// then stops advancing even though it is sending normally, and the reaper
+    /// kills a perfectly healthy link at `STALE_PEER_SECS`. Observed as a node
+    /// reporting `idle 3s`–`idle 5s` on 1 Hz padding links and reaping two
+    /// peers every couple of minutes while those peers saw nothing wrong.
+    ///
+    /// Everything that fans out across peers — padding, keepalives, descriptor
+    /// gossip — is replaceable and repeats on a timer. A stalled reader is not.
+    /// Returns false if the frame was dropped or the link is closed.
+    /// True once the writer task is gone — the link is unusable.
+    pub fn is_closed(&self) -> bool { self.sender.is_closed() }
+
+    pub fn try_send_msg(&self, msg: &Message) -> bool {
+        match crate::wire::frame_message(&self.session, msg) {
+            Ok(frame) => self.sender.try_send(frame).is_ok(),
+            Err(_)    => false,
+        }
+    }
+
+    /// Send a circuit cell, scheduled against this link's other circuits.
+    ///
+    /// Unlike `send_msg`, this doesn't go straight to the writer: it joins
+    /// its circuit's queue and leaves when the scheduler picks it. A circuit
+    /// that has been quiet goes ahead of one that has been flooding, so a
+    /// page load doesn't wait behind a download's backlog.
+    pub fn send_circuit_msg(&self, cid: u32, msg: Message) -> Result<()> {
+        self.queues.push(cid, msg);
+        Ok(())
+    }
+}
+
+// ── Node ──────────────────────────────────────────────────────────────
+
+/// HS-side pending rendezvous action. Queued by `handle_introduce2`
+/// after successful decrypt + AUTH derivation; drained by
+/// `hs_rendezvous_drainer` which builds the RP circuit and sends
+/// RENDEZVOUS1 through it.
+struct HsRendezvousIntent {
+    rp_node_id: [u8; 32],
+    rp_host:    String,
+    rp_port:    u16,
+    cookie:     [u8; 20],
+    server_y:   [u8; 32],
+    auth:       [u8; crate::rendezvous::HS_AUTH_LEN],
+    e2e_keys:   crate::rendezvous::E2EKeys,
+}
+
+/// Result of resolving an HsDescriptor to a usable intro point.
+/// For public services this trivially mirrors the descriptor's
+/// public fields; for client-authorized services the contents
+/// were decrypted from the descriptor's `ClientAuthBlock`.
+#[derive(Debug, Clone)]
+pub struct ResolvedIntro {
+    pub intro_pub:  [u8; 32],
+    pub intro_host: Option<String>,
+    pub intro_port: Option<u16>,
+    /// Node ID (32 bytes) of the intro-terminating relay (the HS node in
+    /// the single-tier design). Zero if the descriptor didn't carry one
+    /// (legacy), in which case `hs_fetch` cannot target the terminal hop
+    /// precisely and returns an error.
+    pub intro_node_id: [u8; 32],
+}
+
+/// The response an `hs_fetch` returns to its caller: the HTTP-ish
+/// status, content type, and raw body bytes served by the hidden
+/// service over the end-to-end rendezvous channel.
+#[derive(Debug, Clone)]
+pub struct HsFetchResponse {
+    pub status:       u16,
+    pub content_type: String,
+    pub body:         Vec<u8>,
+}
+
+/// Parse the minimal `status\ncontent-type\n\n<body>` framing that
+/// `serve_hs_request` produces. Returns `None` if the framing is
+/// malformed (missing header lines or the blank-line separator).
+fn parse_hs_response(bytes: &[u8]) -> Option<HsFetchResponse> {
+    // Find the blank-line separator ("\n\n").
+    let sep = bytes.windows(2).position(|w| w == b"\n\n")?;
+    let header = std::str::from_utf8(&bytes[..sep]).ok()?;
+    let body   = bytes[sep + 2..].to_vec();
+    let mut lines = header.splitn(2, '\n');
+    let status: u16 = lines.next()?.trim().parse().ok()?;
+    let content_type = lines.next().unwrap_or("application/octet-stream").trim().to_string();
+    Some(HsFetchResponse { status, content_type, body })
+}
+
+pub struct PhiNode {
+    pub host:    String,
+    pub port:    u16,
+    pub cert:    RwLock<PhiCert>,
+    pub keypair: StaticKeypair,
+    pub pow:     AdmissionPoW,
+
+    pub routing: RoutingTable,
+    pub dht:     DhtStore,
+    pub board:   MessageBoard,
+    pub hs_mgr:  HsManager,
+    pub store:   Arc<SiteStore>,
+
+    peers:  ARwLock<HashMap<[u8; 32], Arc<PeerConn>>>,
+    /// Clean circuits built ahead of demand. See `circuit_pool`.
+    pool:   std::sync::Mutex<crate::circuit_pool::CircuitPool>,
+    /// Operator family label, reported to the bandwidth scanner and thence
+    /// into the consensus. Empty means unaffiliated. See `path_select`.
+    family: std::sync::RwLock<String>,
+    /// Observed circuit build times, which set the build timeout. See
+    /// `circuit_timing`.
+    build_times: std::sync::Mutex<crate::circuit_timing::BuildTimes>,
+    /// Per-guard circuit outcomes, to catch a guard steering us onto paths
+    /// it controls. See `path_bias`.
+    path_bias: std::sync::Mutex<crate::path_bias::PathBias>,
+    /// Per-address circuit/connection limits. Off unless the operator turns
+    /// it on. See `dos`.
+    dos: std::sync::Mutex<crate::dos::DosGuard>,
+    /// Ed25519 key this relay signs its descriptor with. See `relay_desc`.
+    signing_key: std::sync::RwLock<Option<ed25519_dalek::SigningKey>>,
+    /// Signing keys pinned to node ids, learned over authenticated links.
+    /// A descriptor claiming a node id must match what we pinned for it —
+    /// otherwise a valid signature would only prove someone owns *a* key.
+    pinned_keys: std::sync::RwLock<HashMap<[u8; 32], String>>,
+    /// Verified descriptors, by node id hex.
+    descriptors: std::sync::RwLock<HashMap<String, crate::relay_desc::RelayDescriptor>>,
+    /// The bounded set of guards this client is ever willing to use, and
+    /// where it's persisted. See `guard_sample`.
+    guard_sample: std::sync::RwLock<crate::guard_sample::SampledSet>,
+    guard_sample_path: std::sync::RwLock<Option<std::path::PathBuf>>,
+    guards: ARwLock<Vec<PeerInfo>>,
+
+    /// Persistent guard tracking. Survives daemon restarts to prevent
+    /// the first-hop rotation attack.
+    pub guard_mgr: Arc<crate::guards::GuardManager>,
+
+    /// Layer-2 vanguard set for HS-related circuits. Used as the
+    /// second hop of any circuit built via `build_hs_circuit`. See
+    /// `vanguards.rs` for the threat model. Persistent across daemon
+    /// restarts.
+    pub vanguards: Arc<crate::vanguards::Vanguards>,
+
+    /// Operator-configured padding scheduler for HS-side circuits.
+    /// `None` means use `NoPadding` (no traffic generated). Set via
+    /// `set_hs_padding_scheduler` from daemon startup or runtime.
+    /// Applies to circuits built via the HS rendezvous drain
+    /// (`drain_hs_pending_rendezvous`); doesn't affect general
+    /// `build_circuit` calls.
+    pub hs_padding_scheduler: ARwLock<Option<Arc<dyn crate::padding::PaddingScheduler>>>,
+
+    /// Per-node state machine for multi-hop circuits (CREATE/EXTEND2/RELAY).
+    /// Shared across all peer connections so a RelayCircuit on one
+    /// incoming conn can forward to a different outgoing conn.
+    pub circuits: ARwLock<crate::circuit_mgr::CircuitManager>,
+
+    /// HS-side pending rendezvous intents. Each entry is an
+    /// INTRODUCE2 we've decrypted and ready to act on. A background
+    /// task drains these, builds circuits to the named RPs, and sends
+    /// RENDEZVOUS1. Queue is bounded to prevent OOM from a flood of
+    /// introductions.
+    hs_pending_rendezvous: ARwLock<std::collections::VecDeque<HsRendezvousIntent>>,
+
+    /// Client-side rendezvous completion waiters. Keyed by the RP
+    /// origin-circuit id. When `hs_fetch` (or any caller) drives a
+    /// rendezvous, it registers a oneshot here before sending
+    /// INTRODUCE1, then awaits it. `handle_rendezvous2` fires the
+    /// matching sender once it has either installed the e2e keys
+    /// (`Ok`) or rejected a forged/failed RENDEZVOUS2 (`Err`). This is
+    /// the bridge between the async handle-loop (which processes the
+    /// inbound RENDEZVOUS2 cell) and the orchestration future that
+    /// initiated the fetch — without it, `hs_fetch` has no way to know
+    /// the handshake finished and would have to poll `e2e_keys`.
+    rendezvous_waiters: ARwLock<HashMap<
+        crate::circuit::CircuitId,
+        tokio::sync::oneshot::Sender<Result<()>>,
+    >>,
+
+    /// Client-side waiters for active HS descriptor lookups, keyed by the
+    /// lookup req_id. `lookup_hs_descriptor` registers one, broadcasts an
+    /// HsLookup to peers, and awaits the first HsFound that carries a
+    /// descriptor. Needed because `get_hs` is a purely local cache read —
+    /// descriptors are only stored on the node that published them, so a
+    /// client must ask the network before it can rendezvous.
+    hs_lookup_waiters: ARwLock<HashMap<
+        String,
+        tokio::sync::oneshot::Sender<Option<crate::wire::HsDescriptor>>,
+    >>,
+
+    /// Client-side collectors for end-to-end HS responses. Keyed by the
+    /// RP origin CircuitId. After `hs_fetch` sends its request over the
+    /// e2e channel it registers an mpsc sender here; the origin
+    /// dispatch pushes each inbound e2e DATA chunk into it and signals
+    /// end-of-response by dropping the sender (on END) so the collector
+    /// sees the channel close. Separate from the stream mux because e2e
+    /// HS responses aren't tied to an exit TCP stream.
+    hs_response_collectors: ARwLock<HashMap<
+        crate::circuit::CircuitId,
+        tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    >>,
+
+    /// Monotonic sequence number for our own cert rotations.
+    /// Starts at 0; each rotation broadcast increments and includes it,
+    /// so peers can reject replays and out-of-order announcements.
+    rotation_seq: AtomicU64,
+
+    /// Last rotation sequence accepted per old-node-id. Guards against
+    /// replay of a stale CertRotate: a peer who sees a valid rotation
+    /// with seq=N will reject any later rotation from the same old_id
+    /// with seq≤N.
+    seen_rotation_seqs: ARwLock<HashMap<[u8; 32], u64>>,
+
+    /// Persistent replay cache for gossip messages (DHT stores, HS
+    /// descriptors, board posts). Entries have a TTL so the cache
+    /// stays bounded across long-running nodes.
+    pub replay_cache: Arc<crate::replay::ReplayCache>,
+
+    // HsRegister receive-path instrumentation. Counts, since startup, how many
+    // inbound HS descriptors reached each decision point. Diagnoses the case
+    // where an origin is linked to a responsible node yet that node's dht_keys
+    // stays 0: distinguishes "descriptor never arrived" (rx stays 0) from
+    // "arrived but failed signature/blinding verification" (verify_failed) from
+    // "arrived, verified, dropped as replay" (replay_rejected) from "stored"
+    // (stored). Read via the hs_rxstats control command.
+    pub hs_rx:            AtomicU64,
+    pub hs_rx_verify_fail: AtomicU64,
+    pub hs_rx_replay:     AtomicU64,
+    pub hs_rx_stored:     AtomicU64,
+
+    /// Exit-side TCP write halves, keyed by (circ_id, stream_id). When
+    /// we accept a BEGIN from a client and open a TCP connection, the
+    /// write half goes here so subsequent DATA cells can be pumped
+    /// into the socket. Read half is owned by a spawned task.
+    exit_writers: ARwLock<HashMap<
+        (crate::circuit::CircuitId, u16),
+        Arc<Mutex<tokio::io::WriteHalf<tokio::net::TcpStream>>>
+    >>,
+
+    /// Exit policy: rules for which destinations this node will
+    /// open TCP connections to when acting as an exit. Default
+    /// blocks private ranges, loopback, and common abuse ports.
+    /// Wrapped in RwLock so operators (and integration tests) can
+    /// adjust the policy at runtime without restarting.
+    pub exit_policy: RwLock<crate::exit_policy::ExitPolicy>,
+
+    pub high_security: bool,
+
+    /// Triggered by `shutdown()`. Background loops observe this via
+    /// `shutdown.notified()` and exit cleanly. The accept loop in
+    /// `run()` selects on this too, so a shutdown signal causes
+    /// `run()` to return `Ok(())` rather than hang forever.
+    ///
+    /// Using `Notify` (not `oneshot`) so multiple tasks can observe
+    /// the same signal — notify_waiters wakes all current waiters.
+    shutdown: Arc<tokio::sync::Notify>,
+
+    /// Set once the node has started shutting down. Background tasks
+    /// check this on each loop iteration to avoid racing past the
+    /// shutdown signal. Without this flag, a task that's mid-sleep
+    /// when `shutdown()` is called could wake up and do one more
+    /// iteration before seeing the Notify.
+    shutdown_flag: Arc<std::sync::atomic::AtomicBool>,
+    /// Number of link read-tasks currently alive. See `LinkCountGuard`.
+    pub(super) link_count: Arc<std::sync::atomic::AtomicUsize>,
+
+    /// Pluggable transport for peer-to-peer connections. Default
+    /// is `PlainTcp`. Operators in censored regions can swap in a
+    /// `SubprocessTransport` wrapping obfs4proxy/meek-client/snowflake-client
+    /// to disguise ΦNET traffic.
+    ///
+    /// **Currently used for outbound `connect()` only.** The accept
+    /// loop in `run()` still binds a raw TCP listener — relays accept
+    /// connections from many transports, and which one a peer dialed
+    /// in on isn't visible here (the obfs is on the wire below us).
+    /// Replacing the listener with `transport.listen()` is a
+    /// straightforward extension when needed.
+    /// connections from many transports, and which one a peer dialed
+    /// in on isn't visible here (the obfs is on the wire below us).
+    /// Replacing the listener with `transport.listen()` is a
+    /// straightforward extension when needed.
+    pub transport: Arc<dyn crate::transport::Transport>,
+
+    /// Client-only mode: this node consumes the network but doesn't
+    /// participate as a relay. In this mode the accept loop in
+    /// `run()` doesn't bind a listener at all, so no one can dial
+    /// in. Outbound circuit-build still works.
+    ///
+    /// Default: false (participate as a relay).
+    pub client_only: std::sync::atomic::AtomicBool,
+
+    /// Trusted directory-authority Ed25519 public keys. Used by
+    /// `verify_consensus` to decide which signatures count toward
+    /// the threshold. Empty by default (operator must populate
+    /// either via daemon flags or by loading from a trust file).
+    pub trusted_authorities: tokio::sync::RwLock<Vec<[u8; 32]>>,
+
+    /// Most recently fetched-and-verified consensus document. Set
+    /// by `consensus_fetch_loop` (or a manual `consensus_load`
+    /// control command). Path selection consults this for
+    /// authoritative bandwidth weights and flag info.
+    pub cached_consensus: tokio::sync::RwLock<Option<crate::directory::ConsensusDocument>>,
+    /// End-to-end "com" message store (received + sent), grouped into
+    /// per-peer conversation threads.
+    pub com_inbox: ARwLock<crate::com::Inbox>,
+    /// Store-and-forward mailbox: sealed envelopes this node holds on
+    /// behalf of (possibly offline) recipients until they pull them.
+    pub com_mailbox: ARwLock<crate::com::Mailbox>,
+    /// Learned com contacts: node id → static X25519 key. Populated from
+    /// authenticated peers and from senders of opened messages, so we
+    /// can seal a reply to someone even after they go offline.
+    pub com_contacts: ARwLock<std::collections::HashMap<[u8; 32], [u8; 32]>>,
+    /// Groups and channels we're a member of, keyed by group id.
+    pub com_groups: ARwLock<std::collections::HashMap<[u8; 16], crate::com::Group>>,
+}
+
+impl PhiNode {
+    pub fn new(host: &str, port: u16, cert: PhiCert, store: Arc<SiteStore>) -> Arc<Self> {
+        Self::new_with_keypair(host, port, cert, store, StaticKeypair::generate())
+    }
+
+    /// Build a node with a caller-supplied static keypair. Relays must pass
+    /// a *persisted* key: the consensus publishes this key as the relay's
+    /// `B`, so regenerating it on restart invalidates the published entry
+    /// and every client CREATE fails the ntor handshake.
+    pub fn new_with_keypair(
+        host: &str, port: u16, cert: PhiCert, store: Arc<SiteStore>,
+        keypair: StaticKeypair,
+    ) -> Arc<Self> {
+        let node_id = cert.node_id();
+        let pow     = solve_admission(&cert).expect("admission PoW failed");
+        Arc::new(PhiNode {
+            host:    host.to_string(),
+            port,
+            cert:    RwLock::new(cert),
+            keypair,
+            pow,
+            routing: RoutingTable::new(node_id),
+            dht:     DhtStore::new(),
+            board:   {
+                let dir = dirs::home_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    .join(".phinet");
+                let path = dir.join("board.log");
+                MessageBoard::open(path).unwrap_or_else(|e| {
+                    warn!("board: persistence disabled: {}", e);
+                    MessageBoard::new()
+                })
+            },
+            hs_mgr:  HsManager::new(store.clone()),
+            store,
+            peers:         ARwLock::new(HashMap::new()),
+            pool:          std::sync::Mutex::new(crate::circuit_pool::CircuitPool::new()),
+            family:        std::sync::RwLock::new(String::new()),
+            build_times:   std::sync::Mutex::new(crate::circuit_timing::BuildTimes::new()),
+            path_bias:     std::sync::Mutex::new(crate::path_bias::PathBias::new()),
+            dos:           std::sync::Mutex::new(crate::dos::DosGuard::new()),
+            signing_key:   std::sync::RwLock::new(None),
+            pinned_keys:   std::sync::RwLock::new(HashMap::new()),
+            descriptors:   std::sync::RwLock::new(HashMap::new()),
+            guard_sample:  std::sync::RwLock::new(crate::guard_sample::SampledSet::new()),
+            guard_sample_path: std::sync::RwLock::new(None),
+            guards:        ARwLock::new(Vec::new()),
+            guard_mgr: {
+                let dir = dirs::home_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    .join(".phinet");
+                let path = dir.join("guards.json");
+                Arc::new(crate::guards::GuardManager::open(path).unwrap_or_else(|e| {
+                    warn!("guards: persistence disabled: {}", e);
+                    crate::guards::GuardManager::open(
+                        std::path::PathBuf::from("/tmp/phinet_guards.json")
+                    ).unwrap()
+                }))
+            },
+            vanguards: {
+                let dir = dirs::home_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    .join(".phinet");
+                let path = dir.join("vanguards.json");
+                Arc::new(crate::vanguards::Vanguards::open(path).unwrap_or_else(|e| {
+                    warn!("vanguards: persistence disabled: {}", e);
+                    crate::vanguards::Vanguards::open(
+                        std::path::PathBuf::from("/tmp/phinet_vanguards.json")
+                    ).unwrap()
+                }))
+            },
+            hs_padding_scheduler: ARwLock::new(None),
+            circuits:      ARwLock::new(crate::circuit_mgr::CircuitManager::new()),
+            hs_pending_rendezvous: ARwLock::new(std::collections::VecDeque::new()),
+            rendezvous_waiters:    ARwLock::new(HashMap::new()),
+            hs_lookup_waiters:     ARwLock::new(HashMap::new()),
+            hs_response_collectors: ARwLock::new(HashMap::new()),
+            rotation_seq:          AtomicU64::new(0),
+            hs_rx:             AtomicU64::new(0),
+            hs_rx_verify_fail: AtomicU64::new(0),
+            hs_rx_replay:      AtomicU64::new(0),
+            hs_rx_stored:      AtomicU64::new(0),
+            seen_rotation_seqs:    ARwLock::new(HashMap::new()),
+            replay_cache: {
+                let dir = dirs::home_dir()
+                    .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    .join(".phinet");
+                let path = dir.join("replay.log");
+                // 24-hour TTL: long enough that legitimate delayed
+                // messages still dedupe, short enough that the cache
+                // doesn't grow unbounded.
+                Arc::new(crate::replay::ReplayCache::open(path, 24 * 3600).unwrap_or_else(|e| {
+                    warn!("replay: persistence disabled: {}", e);
+                    crate::replay::ReplayCache::open(
+                        std::path::PathBuf::from("/tmp/phinet_replay.log"),
+                        24 * 3600,
+                    ).unwrap()
+                }))
+            },
+            exit_writers:  ARwLock::new(HashMap::new()),
+            exit_policy:   RwLock::new(crate::exit_policy::ExitPolicy::default()),
+            high_security: false,
+            shutdown:      Arc::new(tokio::sync::Notify::new()),
+            shutdown_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            link_count:    Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            transport: Arc::new(crate::transport::PlainTcp),
+            client_only:         std::sync::atomic::AtomicBool::new(false),
+            trusted_authorities: tokio::sync::RwLock::new(Vec::new()),
+            cached_consensus:    tokio::sync::RwLock::new(None),
+            com_inbox:           ARwLock::new(crate::com::Inbox::new()),
+            com_mailbox:         ARwLock::new(crate::com::Mailbox::new(24 * 3600)),
+            com_contacts:        ARwLock::new(std::collections::HashMap::new()),
+            com_groups:          ARwLock::new(std::collections::HashMap::new()),
+        })
+    }
+
+    pub fn node_id(&self) -> [u8; 32]  { self.cert.read().unwrap().node_id() }
+    pub fn node_id_hex(&self) -> String { hex::encode(self.node_id()) }
+
+    /// Current depth of the HS-side pending-rendezvous queue. Used by
+    /// integration tests to confirm INTRODUCE2 decryption and intent
+    /// enqueueing succeeded.
+    pub async fn hs_rendezvous_pending_len(&self) -> usize {
+        self.hs_pending_rendezvous.read().await.len()
+    }
+
+    /// Current public x25519 static key for this node. Needed by
+    /// rendezvous clients that are told about us via a descriptor.
+    pub fn static_pub(&self) -> [u8; 32] {
+        self.keypair.public_bytes()
+    }
+
+    /// Snapshot of currently-connected peers' PeerInfo. Used primarily
+    /// for diagnostics, CLI status output, and integration tests.
+    pub async fn peers_snapshot(&self) -> Vec<crate::dht::PeerInfo> {
+        self.peers.read().await.values()
+            .map(|p| p.info.clone())
+            .collect()
+    }
+
+}
+
+// ── Implementation modules ────────────────────────────────────────────
+//
+// `PhiNode`'s methods were one 5,600-line `impl` block in a single 7,000-line
+// file holding the peer table, DHT, circuits, hidden services, com and every
+// maintenance loop at once. Almost every hard bug in this code has been an
+// interaction *between* those concerns — a lock taken in one while another held
+// it, two subsystems disagreeing about the same state — and a single file gives
+// you no boundary at which to notice.
+//
+// Rust allows inherent `impl` blocks for a type in any module of the defining
+// crate, and a child module can see its parent's private fields, so this is a
+// pure regrouping: no visibility changes, no API changes, the same methods on
+// the same type. Split along the lines Tor uses (link layer, circuits,
+// directory, hidden services, maintenance) so the seams sit where the
+// subsystems actually meet.
+
+mod link;      // listener, handshake, connect, peer registration, dispatch
+mod com;       // end-to-end messaging and groups
+mod circuit;   // onion, circuit cells, rendezvous plumbing, exit streams
+mod dht;       // DHT lookups, HS descriptor lookup, board
+mod api;       // public node API and circuit-building API
+mod hs;        // hidden-service / rendezvous API
+mod maint;     // background maintenance loops
+
+
+/// Compute the HMAC-SHA256 tag binding a CertRotate announcement to
+/// the (old, new) identity transition. Both sides of a peer session
+/// derive the same `link_key` via `Session::rotation_link_key`, so
+/// the receiver can recompute this tag and compare byte-for-byte.
+/// Returns exactly 32 bytes; no truncation.
+fn compute_rotation_sig(
+    link_key: &[u8; 32],
+    old_node_id: &[u8; 32],
+    new_node_id: &[u8; 32],
+    new_cert_json: &str,
+    seq: u64,
+    ts: u64,
+) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(link_key)
+        .expect("hmac key");
+    mac.update(b"phinet-cert-rotate-v1:");
+    mac.update(old_node_id);
+    mac.update(new_node_id);
+    mac.update(new_cert_json.as_bytes());
+    mac.update(&seq.to_be_bytes());
+    mac.update(&ts.to_be_bytes());
+    let tag = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&tag);
+    out
+}
+
+/// Pure-function rotation verification. Returns the parsed new cert
+/// on success or an error describing which check failed. Used by
+/// `handle_cert_rotate` and directly by unit tests.
+///
+/// Checks performed (all must pass):
+/// 1. HMAC `link_sig` matches `compute_rotation_sig` under `link_key`.
+/// 2. New cert JSON parses and `PhiCert::verify()` returns true.
+/// 3. Derived node_id matches claimed `new_node_id`.
+pub(crate) fn verify_rotation(
+    link_key: &[u8; 32],
+    msg: &crate::wire::CertRotate,
+) -> Result<crate::cert::PhiCert> {
+    // Parse IDs
+    let old_id_vec = hex::decode(&msg.old_node_id)
+        .map_err(|_| Error::Crypto("cert rotate: bad old_node_id hex".into()))?;
+    if old_id_vec.len() != 32 {
+        return Err(Error::Crypto("cert rotate: old_node_id not 32 bytes".into()));
+    }
+    let mut old_id = [0u8; 32]; old_id.copy_from_slice(&old_id_vec);
+
+    let new_id_vec = hex::decode(&msg.new_node_id)
+        .map_err(|_| Error::Crypto("cert rotate: bad new_node_id hex".into()))?;
+    if new_id_vec.len() != 32 {
+        return Err(Error::Crypto("cert rotate: new_node_id not 32 bytes".into()));
+    }
+    let mut new_id = [0u8; 32]; new_id.copy_from_slice(&new_id_vec);
+
+    // HMAC
+    let sig_vec = hex::decode(&msg.link_sig)
+        .map_err(|_| Error::Crypto("cert rotate: bad sig hex".into()))?;
+    if sig_vec.len() != 32 {
+        return Err(Error::Crypto("cert rotate: sig not 32 bytes".into()));
+    }
+    let mut sig = [0u8; 32]; sig.copy_from_slice(&sig_vec);
+
+    let expect = compute_rotation_sig(
+        link_key, &old_id, &new_id, &msg.new_cert_json, msg.seq, msg.ts);
+    if !ct_eq_32(&sig, &expect) {
+        return Err(Error::AuthFailed);
+    }
+
+    // Cert JSON + math
+    let wire_cert: crate::cert::WireCert = serde_json::from_str(&msg.new_cert_json)
+        .map_err(|e| Error::Crypto(format!("cert rotate: json: {e}")))?;
+    let new_cert = crate::cert::PhiCert::from_wire(&wire_cert)?;
+    if !new_cert.verify() {
+        return Err(Error::Crypto("cert rotate: math failed".into()));
+    }
+
+    // Binding: new_id must be the derived node_id of the new cert
+    let derived = new_cert.node_id();
+    if derived != new_id {
+        return Err(Error::Crypto("cert rotate: node_id binding mismatch".into()));
+    }
+
+    Ok(new_cert)
+}
+
+fn rand_bytes(n: usize) -> Vec<u8> {
+    let mut v = vec![0u8; n];
+    OsRng.fill_bytes(&mut v);
+    v
+}
+
+fn rand_u32() -> u32 {
+    let mut b = [0u8; 4];
+    OsRng.fill_bytes(&mut b);
+    u32::from_le_bytes(b)
+}
+
+use crate::timing::ct_eq_32;
+
+// ── Tests ─────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    use crate::cert::{PhiCert, CertBits};
+    use crate::wire::CertRotate;
+
+    /// Build a small valid cert for testing. Uses smallest available
+    /// bit size to keep test runtime reasonable.
+    fn small_cert() -> PhiCert {
+        PhiCert::generate(CertBits::B256).expect("gen cert")
+    }
+
+    fn make_rotation(
+        old_cert: &PhiCert,
+        new_cert: &PhiCert,
+        link_key: &[u8; 32],
+        seq: u64,
+        ts: u64,
+    ) -> CertRotate {
+        let old_id = old_cert.node_id();
+        let new_id = new_cert.node_id();
+        let wire   = new_cert.to_wire();
+        let json   = serde_json::to_string(&wire).unwrap();
+        let sig    = compute_rotation_sig(link_key, &old_id, &new_id, &json, seq, ts);
+        CertRotate {
+            old_node_id:   hex::encode(old_id),
+            new_node_id:   hex::encode(new_id),
+            new_cert_json: json,
+            seq,
+            ts,
+            link_sig:      hex::encode(sig),
+        }
+    }
+
+    #[test]
+    fn valid_rotation_accepted() {
+        let old_cert = small_cert();
+        let new_cert = old_cert.rotate().unwrap();
+        let key      = [0x42u8; 32];
+        let msg      = make_rotation(&old_cert, &new_cert, &key, 1, 1700000000);
+
+        let verified = verify_rotation(&key, &msg).expect("should verify");
+        assert_eq!(verified.node_id(), new_cert.node_id());
+    }
+
+    #[test]
+    fn tampered_hmac_rejected() {
+        let old_cert = small_cert();
+        let new_cert = old_cert.rotate().unwrap();
+        let key      = [0x42u8; 32];
+        let mut msg  = make_rotation(&old_cert, &new_cert, &key, 1, 1700000000);
+
+        // Flip one bit in the hex sig
+        let mut bytes = hex::decode(&msg.link_sig).unwrap();
+        bytes[17] ^= 1;
+        msg.link_sig = hex::encode(bytes);
+
+        assert!(matches!(verify_rotation(&key, &msg), Err(Error::AuthFailed)));
+    }
+
+    #[test]
+    fn wrong_link_key_rejected() {
+        let old_cert = small_cert();
+        let new_cert = old_cert.rotate().unwrap();
+        let key      = [0x42u8; 32];
+        let msg      = make_rotation(&old_cert, &new_cert, &key, 1, 1700000000);
+
+        // Different key — an attacker who doesn't share our session
+        let wrong_key = [0x43u8; 32];
+        assert!(matches!(verify_rotation(&wrong_key, &msg), Err(Error::AuthFailed)));
+    }
+
+    #[test]
+    fn node_id_binding_enforced() {
+        // Attacker signs a rotation pointing to cert X but claims
+        // new_node_id is from cert Y. Verifier must catch the mismatch.
+        let old_cert = small_cert();
+        let new_cert = old_cert.rotate().unwrap();
+        let decoy    = small_cert();
+        let key      = [0x42u8; 32];
+
+        let old_id   = old_cert.node_id();
+        let fake_id  = decoy.node_id();     // doesn't match the embedded cert
+        let real_id  = new_cert.node_id();
+        assert_ne!(fake_id, real_id);
+
+        let wire = new_cert.to_wire();
+        let json = serde_json::to_string(&wire).unwrap();
+        let sig  = compute_rotation_sig(&key, &old_id, &fake_id, &json, 1, 0);
+        let msg  = CertRotate {
+            old_node_id:   hex::encode(old_id),
+            new_node_id:   hex::encode(fake_id),    // LIE
+            new_cert_json: json,
+            seq:           1,
+            ts:            0,
+            link_sig:      hex::encode(sig),
+        };
+        // HMAC passes (we signed the lie), but binding check fails.
+        let err = verify_rotation(&key, &msg);
+        assert!(err.is_err());
+        let err_str = format!("{:?}", err.unwrap_err());
+        assert!(err_str.contains("binding") || err_str.contains("node_id"),
+                "expected binding error, got: {}", err_str);
+    }
+
+    #[test]
+    fn corrupt_cert_json_rejected() {
+        let old_cert = small_cert();
+        let new_cert = old_cert.rotate().unwrap();
+        let key      = [0x42u8; 32];
+        let mut msg  = make_rotation(&old_cert, &new_cert, &key, 1, 0);
+
+        // Mangle the JSON — HMAC will fail first since the sig was
+        // computed over the original text.
+        msg.new_cert_json = "{not valid json".to_string();
+        // The HMAC was computed over the *original* json, so mangling
+        // the field invalidates it. verify_rotation hits HMAC check first.
+        assert!(verify_rotation(&key, &msg).is_err());
+    }
+
+    #[test]
+    fn sig_binds_to_seq_and_ts() {
+        // If attacker replays a valid rotation but changes seq/ts,
+        // the sig should no longer verify.
+        let old_cert = small_cert();
+        let new_cert = old_cert.rotate().unwrap();
+        let key      = [0x42u8; 32];
+        let mut msg  = make_rotation(&old_cert, &new_cert, &key, 5, 1700000000);
+
+        msg.seq = 6; // attacker tries to replay with higher seq
+        assert!(matches!(verify_rotation(&key, &msg), Err(Error::AuthFailed)));
+
+        let mut msg2 = make_rotation(&old_cert, &new_cert, &key, 5, 1700000000);
+        msg2.ts = 1700001000;
+        assert!(matches!(verify_rotation(&key, &msg2), Err(Error::AuthFailed)));
+    }
+
+    #[test]
+    fn compute_rotation_sig_is_deterministic() {
+        let key    = [0x11u8; 32];
+        let old_id = [0xAAu8; 32];
+        let new_id = [0xBBu8; 32];
+        let json   = r#"{"fake":"cert"}"#;
+
+        let s1 = compute_rotation_sig(&key, &old_id, &new_id, json, 42, 1000);
+        let s2 = compute_rotation_sig(&key, &old_id, &new_id, json, 42, 1000);
+        assert_eq!(s1, s2);
+
+        // Changing any field produces a different sig
+        let s_diff_key = compute_rotation_sig(&[0x12u8; 32], &old_id, &new_id, json, 42, 1000);
+        assert_ne!(s1, s_diff_key);
+        let s_diff_seq = compute_rotation_sig(&key, &old_id, &new_id, json, 43, 1000);
+        assert_ne!(s1, s_diff_seq);
+    }
+
+    // ── ResolvedIntro / resolve_hs_descriptor ──────────────────────
+
+    use crate::hidden_service::HiddenService;
+    use crate::hs_identity::{current_epoch, sign_descriptor};
+    use x25519_dalek::{StaticSecret, PublicKey as XPub};
+
+    #[test]
+    fn resolve_public_descriptor_returns_plaintext_intro() {
+        let cert = PhiCert::generate(CertBits::B256).unwrap();
+        let hs = HiddenService::new(&cert, "svc-pub");
+        let unsigned = hs.descriptor(Some("intro.host"), Some(7700));
+        let signed = sign_descriptor(&hs.identity, unsigned, current_epoch());
+
+        // No client secrets needed for a public descriptor
+        let resolved = PhiNode::resolve_hs_descriptor(&signed, &[])
+            .expect("resolve should succeed")
+            .expect("public descriptor should resolve");
+        assert_eq!(resolved.intro_host.as_deref(), Some("intro.host"));
+        assert_eq!(resolved.intro_port, Some(7700));
+        // intro_pub should match the HS's intro key
+        let expected: [u8; 32] = *hs.intro_pub.as_bytes();
+        assert_eq!(resolved.intro_pub, expected);
+    }
+
+    #[test]
+    fn resolve_authed_descriptor_with_correct_secret() {
+        let cert = PhiCert::generate(CertBits::B256).unwrap();
+        let hs = HiddenService::new(&cert, "svc-priv");
+
+        let alice_sec = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let alice_pub = *XPub::from(&alice_sec).as_bytes();
+
+        let unsigned = hs.descriptor_with_client_auth(
+            Some("intro.host"), Some(8800),
+            &[alice_pub],
+        ).expect("build authed");
+        let signed = sign_descriptor(&hs.identity, unsigned, current_epoch());
+
+        let resolved = PhiNode::resolve_hs_descriptor(&signed, &[alice_sec])
+            .expect("resolve")
+            .expect("alice should be authorized");
+        assert_eq!(resolved.intro_host.as_deref(), Some("intro.host"));
+        assert_eq!(resolved.intro_port, Some(8800));
+        let expected: [u8; 32] = *hs.intro_pub.as_bytes();
+        assert_eq!(resolved.intro_pub, expected);
+    }
+
+    #[test]
+    fn resolve_authed_descriptor_unauthorized_client() {
+        let cert = PhiCert::generate(CertBits::B256).unwrap();
+        let hs = HiddenService::new(&cert, "svc-priv");
+
+        let alice_sec = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let alice_pub = *XPub::from(&alice_sec).as_bytes();
+        let eve_sec = StaticSecret::random_from_rng(rand::rngs::OsRng);
+
+        let unsigned = hs.descriptor_with_client_auth(
+            Some("intro.host"), Some(8800),
+            &[alice_pub],   // only alice authorized
+        ).unwrap();
+        let signed = sign_descriptor(&hs.identity, unsigned, current_epoch());
+
+        // Eve tries her own secret — must get None (not error)
+        let r = PhiNode::resolve_hs_descriptor(&signed, &[eve_sec])
+            .expect("resolve should not error on unauthorized");
+        assert!(r.is_none(),
+            "unauthorized client should get None, not an error");
+    }
+
+    #[test]
+    fn resolve_authed_descriptor_tries_multiple_secrets() {
+        // Caller might have several authorized-client identities (e.g.
+        // for different hidden services). resolve_hs_descriptor tries
+        // each in turn; only one needs to match.
+        let cert = PhiCert::generate(CertBits::B256).unwrap();
+        let hs = HiddenService::new(&cert, "svc-priv");
+
+        // Three secrets — only the third is authorized
+        let unrelated_a = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let unrelated_b = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let alice_sec = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let alice_pub = *XPub::from(&alice_sec).as_bytes();
+
+        let unsigned = hs.descriptor_with_client_auth(
+            Some("intro.host"), Some(8800),
+            &[alice_pub],
+        ).unwrap();
+        let signed = sign_descriptor(&hs.identity, unsigned, current_epoch());
+
+        let resolved = PhiNode::resolve_hs_descriptor(
+            &signed, &[unrelated_a, unrelated_b, alice_sec],
+        ).expect("resolve").expect("alice authorized");
+        // Successfully recovered intro_pub
+        assert_eq!(resolved.intro_pub, *hs.intro_pub.as_bytes());
+    }
+
+    #[test]
+    fn resolve_rejects_unsigned_descriptor() {
+        // Resolve must verify signature first regardless of auth model.
+        // A descriptor with no signature must be rejected.
+        let cert = PhiCert::generate(CertBits::B256).unwrap();
+        let hs = HiddenService::new(&cert, "svc");
+        let unsigned = hs.descriptor(Some("h"), Some(1));
+        // Don't sign it — sig field stays empty
+
+        let r = PhiNode::resolve_hs_descriptor(&unsigned, &[]);
+        assert!(r.is_err(),
+            "unsigned descriptor must fail signature check");
+    }
+
+    #[test]
+    fn resolve_rejects_tampered_descriptor() {
+        let cert = PhiCert::generate(CertBits::B256).unwrap();
+        let hs = HiddenService::new(&cert, "svc");
+        let unsigned = hs.descriptor(Some("h"), Some(1));
+        let mut signed = sign_descriptor(&hs.identity, unsigned, current_epoch());
+
+        // Tamper: change intro_host. Sig was over original.
+        signed.intro_host = Some("attacker.example".into());
+
+        let r = PhiNode::resolve_hs_descriptor(&signed, &[]);
+        assert!(r.is_err(),
+            "tampered descriptor must fail signature");
+    }
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    use crate::cert::{CertBits, PhiCert};
+    use crate::store::SiteStore;
+    use std::sync::Arc;
+
+
+    fn node(port: u16) -> Arc<PhiNode> {
+        let cert = PhiCert::generate(CertBits::B256).expect("gen cert");
+        PhiNode::new("127.0.0.1", port, cert, Arc::new(SiteStore::new_test()))
+    }
+
+    /// Two real nodes complete the ephemeral-DH-then-encrypted-cert
+    /// handshake over a loopback TCP connection and register each other
+    /// as peers. Registration only happens after each side successfully
+    /// decrypts the other's encrypted HANDSHAKE / HANDSHAKE_ACK, so this
+    /// passing proves the cert exchange is carried (and correctly
+    /// round-tripped) under the session key rather than in the clear.
+    #[tokio::test]
+    async fn encrypted_handshake_two_nodes_register_each_other() {
+        let a = node(7001);
+        let b = node(7002);
+        let a_id = a.node_id();
+        let b_id = b.node_id();
+        assert_ne!(a_id, b_id);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let baddr = listener.local_addr().unwrap();
+
+        let b_srv = Arc::clone(&b);
+        let accept = tokio::spawn(async move {
+            let (stream, addr) = listener.accept().await.unwrap();
+            b_srv.handle_incoming(stream, addr).await
+        });
+
+        Arc::clone(&a)
+            .connect(&baddr.ip().to_string(), baddr.port())
+            .await
+            .expect("initiator handshake should succeed");
+        accept.await.unwrap().expect("responder handshake should succeed");
+
+        // Let the spawned reader/writer tasks settle.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert!(a.peers.read().await.contains_key(&b_id),
+            "initiator should have registered the responder");
+        assert!(b.peers.read().await.contains_key(&a_id),
+            "responder should have registered the initiator");
+    }
+
+    /// End-to-end: A connects to B, then sends B an encrypted com
+    /// message. B's inbox should contain the decrypted body attributed
+    /// to A, and A's own outgoing thread should mirror it.
+    #[tokio::test]
+    async fn com_message_delivers_over_phinet_link() {
+        let a = node(7011);
+        let b = node(7012);
+        let a_id = a.node_id();
+        let b_id = b.node_id();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let baddr = listener.local_addr().unwrap();
+        let b_srv = Arc::clone(&b);
+        let accept = tokio::spawn(async move {
+            let (stream, addr) = listener.accept().await.unwrap();
+            b_srv.handle_incoming(stream, addr).await
+        });
+        Arc::clone(&a).connect(&baddr.ip().to_string(), baddr.port()).await.unwrap();
+        accept.await.unwrap().unwrap();
+
+        // A → B.
+        Arc::clone(&a).com_send_to(b_id, "hello over phinet").await
+            .expect("send should succeed");
+
+        // Wait for B's reader task to dispatch + store.
+        let mut got = None;
+        for _ in 0..40 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let conv = b.com_conversation(&a_id).await;
+            if let Some(m) = conv.first() { got = Some(m.clone()); break; }
+        }
+        let (outgoing, _ts, body, _mid) = got.expect("B should have received the message");
+        assert!(!outgoing, "B's copy is incoming");
+        assert_eq!(body, "hello over phinet");
+
+        // A's own thread mirrors the sent message.
+        let a_conv = a.com_conversation(&b_id).await;
+        assert_eq!(a_conv.len(), 1);
+        assert!(a_conv[0].0, "A's copy is outgoing");
+        assert_eq!(a_conv[0].2, "hello over phinet");
+    }
+
+    /// Connect `a` (initiator) to `b` (responder) over loopback and
+    /// return once both have registered each other.
+    async fn link(a: &Arc<PhiNode>, b: &Arc<PhiNode>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let baddr = listener.local_addr().unwrap();
+        let b_srv = Arc::clone(b);
+        let accept = tokio::spawn(async move {
+            let (s, addr) = listener.accept().await.unwrap();
+            b_srv.handle_incoming(s, addr).await
+        });
+        Arc::clone(a).connect(&baddr.ip().to_string(), baddr.port()).await.unwrap();
+        accept.await.unwrap().unwrap();
+    }
+
+    /// Offline delivery: A sends to B while B is offline. A relay R holds
+    /// the sealed mail; when B connects to R and pulls, it arrives.
+    #[tokio::test]
+    async fn com_offline_delivery_via_mailbox() {
+        let a = node(7021); // sender
+        let r = node(7022); // relay / mailbox
+        let b = node(7023); // recipient, initially offline
+        let a_id  = a.node_id();
+        let b_id  = b.node_id();
+        let b_pub = b.static_pub();
+
+        // A ↔ R only. B is not connected to anything yet.
+        link(&a, &r).await;
+
+        // A sends to (offline) B; the ComStore gossip lands in R's mailbox.
+        Arc::clone(&a).com_send(b_id, b_pub, "offline hi").await.unwrap();
+
+        let mut held = 0;
+        for _ in 0..60 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            held = r.com_mailbox.read().await.len();
+            if held > 0 { break; }
+        }
+        assert!(held >= 1, "relay should hold mail for offline B");
+
+        // B comes online, connects to R, and pulls its mail.
+        link(&b, &r).await;
+        Arc::clone(&b).com_pull().await;
+
+        let mut got = None;
+        for _ in 0..60 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let conv = b.com_conversation(&a_id).await;
+            if let Some(m) = conv.first() { got = Some(m.clone()); break; }
+        }
+        let (outgoing, _ts, body, _mid) = got.expect("B should receive offline mail");
+        assert!(!outgoing, "B's copy is incoming");
+        assert_eq!(body, "offline hi");
+    }
+
+    /// Groups: A creates a group, invites B (key delivered inside a
+    /// sealed 1:1 invite), then posts to the group; B — now a member —
+    /// receives and decrypts the group message.
+    #[tokio::test]
+    async fn com_group_message_reaches_invited_member() {
+        let a = node(7031);
+        let b = node(7032);
+        let b_id = b.node_id();
+        link(&a, &b).await;
+        // A learns B's key from the link (contacts), so it can invite.
+
+        let g = Arc::clone(&a).com_create_group("crew", false).await;
+        let gid = g.group_id;
+        let thread = PhiNode::group_thread_id(&gid);
+
+        Arc::clone(&a).com_invite_to_group(gid, b_id).await
+            .expect("invite should send");
+
+        // Wait for B to join the group (invite arrives via gossip).
+        let mut joined = false;
+        for _ in 0..60 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            if b.com_groups.read().await.contains_key(&gid) { joined = true; break; }
+        }
+        assert!(joined, "B should have joined the group from the invite");
+
+        // A posts to the group.
+        Arc::clone(&a).com_send_group(gid, "hello crew").await.unwrap();
+
+        // B receives + decrypts it in the group thread.
+        let mut got = None;
+        for _ in 0..60 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let conv = b.com_conversation(&thread).await;
+            if let Some(m) = conv.first() { got = Some(m.clone()); break; }
+        }
+        let (_out, _ts, body, _mid) = got.expect("B should receive the group message");
+        assert_eq!(body, "hello crew");
+    }
+
+    /// Circuit-injected (sender-anonymous) delivery: A builds a circuit
+    /// to B and injects a sealed envelope for C at the exit. We drive the
+    /// circuit path directly (not the gossip fallback) to prove the exit
+    /// injects it into store-and-forward.
+    #[tokio::test]
+    async fn com_circuit_injection_reaches_exit() {
+        use crate::circuit::RelayCommand;
+        let a = node(7041); // origin
+        let b = node(7042); // relay / exit
+        let c = node(7043); // recipient (only its key is needed here)
+        let c_pub = c.static_pub();
+        link(&a, &b).await;
+
+        let ts    = crate::com::now_secs();
+        let epoch = crate::com::current_epoch();
+        let env = crate::com::seal(&a.keypair.secret, a.node_id(), a.static_pub(),
+                                   c_pub, epoch, ts, b"anon hi");
+        let compact = env.to_compact().expect("compact");
+        assert!(compact.len() <= crate::circuit::RELAY_DATA_MAX);
+
+        // Build a real 1-hop circuit A→B and inject over it.
+        let path = a.com_circuit_path(1).await;
+        assert_eq!(path.len(), 1, "A should have exactly B as a peer");
+        let cid = Arc::clone(&a).build_circuit(path).await.expect("circuit build");
+        a.send_origin_relay(cid, RelayCommand::ComInject, compact).await
+            .expect("circuit inject");
+
+        // The exit (B) should have injected the envelope into its mailbox
+        // under C's blinded address — proving delivery entered the network
+        // at B, not from A's own link as a ComStore.
+        let addr = crate::com::blinded_addr(&c_pub, epoch);
+        let mut held = 0;
+        for _ in 0..80 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            held = b.com_mailbox.read().await.peek(&addr).len();
+            if held > 0 { break; }
+        }
+        assert!(held >= 1, "exit should have injected the envelope into its mailbox");
+    }
+
+    /// Consensus-driven topology: a node that has a consensus listing a
+    /// relay it never bootstrapped to should *dial that relay itself* as
+    /// a guard. This is the piece that turns a bootstrap star into a
+    /// mesh — nodes connect to relays learned from the consensus, not
+    /// only whoever they were hand-pointed at.
+    #[tokio::test]
+    async fn dials_a_guard_from_the_consensus() {
+        use crate::directory::{ConsensusDocument, PeerEntry};
+        // Start from a clean guard file so add_candidate has room.
+        if let Some(h) = dirs::home_dir() {
+            let _ = std::fs::remove_file(h.join(".phinet/guards.json"));
+        }
+        let a = node(7051);   // has the consensus, will dial
+        let b = node(7052);   // the relay listed in it
+
+        // B listens persistently.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let baddr = listener.local_addr().unwrap();
+        let b_srv = Arc::clone(&b);
+        tokio::spawn(async move {
+            loop {
+                let (s, addr) = match listener.accept().await { Ok(x) => x, Err(_) => break };
+                let b2 = Arc::clone(&b_srv);
+                tokio::spawn(async move { let _ = b2.handle_incoming(s, addr).await; });
+            }
+        });
+
+        // A's consensus lists B — but A never bootstrapped to it.
+        let doc = ConsensusDocument {
+            network_id:  "phinet-mainnet".into(),
+            shared_random: String::new(),
+            srv_commitments: Vec::new(),
+            valid_after: 1,
+            valid_until: 4_102_444_800,
+            peers: vec![PeerEntry {
+                node_id_hex:    hex::encode(b.node_id()),
+                host:           baddr.ip().to_string(),
+                port:           baddr.port(),
+                static_pub_hex: hex::encode(b.static_pub()),
+                flags: 0, bandwidth_kbs: 1000, exit_policy_summary: "default".into(),
+ family: String::new(),
+            }],
+            signatures: vec![],
+        };
+        *a.cached_consensus.write().await = Some(doc);
+        assert!(a.peers.read().await.is_empty(), "A starts with no peers");
+
+        // Run guard maintenance — A should dial B from the consensus.
+        a.maintain_guards_from_consensus().await;
+
+        let b_id = b.node_id();
+        let mut linked = false;
+        for _ in 0..40 {
+            if a.peers.read().await.contains_key(&b_id) { linked = true; break; }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(linked, "A should have dialed its consensus guard B and linked");
+        assert!(a.guard_mgr.is_guard(&b_id), "B should be pinned as a guard");
+    }
+
+    /// Anonymity-preserving contact model: you can only message someone
+    /// whose address you were given. A node NOT in peers/contacts does
+    /// not resolve — even if it's in the consensus — until you add it by
+    /// address.
+    #[tokio::test]
+    async fn com_messages_only_known_contacts() {
+        let a = node(7061);
+        let b = node(7062);
+        let b_id  = b.node_id();
+        let b_pub = b.static_pub();
+
+        // Unknown recipient: no resolution, no roster to fall back to.
+        assert_eq!(a.com_resolve_pub(&b_id).await, None,
+                   "an unknown node must not resolve");
+
+        // B shares its address out of band; A adds it.
+        let addr = b.com_my_address();
+        let (nid, spk) = crate::com::address_decode(&addr).expect("valid address");
+        assert_eq!(nid, b_id);
+        assert_eq!(spk, b_pub);
+        a.com_add_contact(nid, spk).await;
+
+        // Now — and only now — A can resolve B.
+        assert_eq!(a.com_resolve_pub(&b_id).await, Some(b_pub),
+                   "after adding by address, the contact resolves");
+    }
+
+    /// A peer that goes silent (its 1 Hz padding stops) is reaped from
+    /// the peer table + routing, so a vanished node can't linger as a
+    /// consensus ghost.
+    #[tokio::test]
+    async fn reaps_a_silent_peer() {
+        let a = node(7071);
+        let b = node(7072);
+        link(&a, &b).await;
+        let b_id = b.node_id();
+        assert!(a.peers.read().await.contains_key(&b_id), "linked");
+
+        // Freshly linked → not stale → kept.
+        let now = crate::com::now_secs();
+        assert!(a.reap_dead_peers(now).await.is_empty());
+        assert!(a.peers.read().await.contains_key(&b_id), "fresh peer kept");
+
+        // Past the stale window → silent → reaped.
+        let evicted = a.reap_dead_peers(now + STALE_PEER_SECS + 100).await;
+        assert!(evicted.contains(&b_id), "silent peer reaped");
+        assert!(!a.peers.read().await.contains_key(&b_id), "removed from peer table");
+        assert!(a.routing.all_peers().iter().all(|p| p.node_id != b_id),
+                "removed from routing");
+    }
+
+    /// A pinned guard that has fallen out of the consensus is retired,
+    /// so a node stops forever redialing a relay whose identity no
+    /// longer exists (the stale-guards.json ghost).
+    #[tokio::test]
+    async fn new_identity_keeps_guards_and_clears_circuits() {
+        // "New identity" must give the user fresh circuits WITHOUT rotating
+        // guards. Rotating them would hand this client's address to another
+        // relay on every click — turning a privacy control into a
+        // deanonymisation gadget. Only the entry point (which already knows
+        // where we are) stays; everything downstream is rebuilt.
+        if let Some(h) = dirs::home_dir() {
+            let _ = std::fs::remove_file(h.join(".phinet/guards.json"));
+        }
+        let a = node(7091);
+        let g = [0x5Au8; 32];
+        a.guard_mgr.add_candidate(&g, "127.0.0.1", 1);
+        assert!(a.guard_mgr.is_guard(&g), "guard pinned before new_identity");
+
+        a.new_identity().await;
+
+        assert!(a.guard_mgr.is_guard(&g),
+                "new_identity must NOT rotate guards — that is the leak it used to cause");
+        assert!(a.circuits.read().await.origins.is_empty(),
+                "new_identity must clear origin circuits");
+    }
+
+    #[tokio::test]
+    async fn retires_guards_not_in_consensus() {
+        use crate::directory::{ConsensusDocument, PeerEntry};
+        if let Some(h) = dirs::home_dir() {
+            let _ = std::fs::remove_file(h.join(".phinet/guards.json"));
+        }
+        let a = node(7081);
+        // A stale guard from a "previous session" — unreachable, fast-refused.
+        let ghost = [0xABu8; 32];
+        a.guard_mgr.add_candidate(&ghost, "127.0.0.1", 1);
+        assert!(a.guard_mgr.is_guard(&ghost), "ghost pinned");
+
+        // Current consensus lists a different node (also fast-refused).
+        let real = [0xCDu8; 32];
+        let doc = ConsensusDocument {
+            network_id: "phinet-mainnet".into(),
+            shared_random: String::new(),
+            srv_commitments: Vec::new(),
+            valid_after: 1, valid_until: 4_102_444_800,
+            peers: vec![PeerEntry {
+                node_id_hex:    hex::encode(real),
+                host:           "127.0.0.1".into(),
+                port:           1,
+                static_pub_hex: hex::encode([9u8; 32]),
+                flags: 0, bandwidth_kbs: 1000, exit_policy_summary: "default".into(),
+ family: String::new(),
+            }],
+            signatures: vec![],
+        };
+        *a.cached_consensus.write().await = Some(doc);
+
+        a.maintain_guards_from_consensus().await;
+
+        assert!(!a.guard_mgr.is_guard(&ghost),
+                "stale guard not in consensus should be retired");
+    }
+
+    // ── Full end-to-end hidden-service GET over rendezvous ────────────
+
+    /// Mesh every node in `nodes` with every other over loopback, so
+    /// any node can serve as any hop of a circuit (build_hs_circuit
+    /// requires all hops to be pre-connected peers).
+    async fn full_mesh(nodes: &[Arc<PhiNode>]) {
+        for i in 0..nodes.len() {
+            for j in (i + 1)..nodes.len() {
+                link(&nodes[i], &nodes[j]).await;
+            }
+        }
+    }
+
+    /// Build a consensus document listing the given relay nodes, all
+    /// flagged usable for every hop position so path selection has a
+    /// full set to choose from.
+    fn consensus_of(relays: &[Arc<PhiNode>]) -> crate::directory::ConsensusDocument {
+        use crate::directory::{ConsensusDocument, PeerEntry, PeerFlags};
+        let flags = (PeerFlags::STABLE | PeerFlags::FAST | PeerFlags::GUARD
+                     | PeerFlags::EXIT | PeerFlags::RUNNING | PeerFlags::VALID).bits();
+        // Path selection prefers relays in distinct /16 subnets, so give
+        // each consensus entry a cosmetically-distinct host. Circuit
+        // building routes by node_id via the peer table (not by this
+        // host), so distinct IPs here only affect diversity scoring, not
+        // actual connectivity — the nodes are still reached over their
+        // real loopback links.
+        let peers = relays.iter().enumerate().map(|(i, n)| PeerEntry {
+            node_id_hex:    hex::encode(n.node_id()),
+            host:           format!("10.{}.0.1", i),
+            port:           n.port,
+            static_pub_hex: hex::encode(n.static_pub()),
+            flags,
+            bandwidth_kbs:  1000,
+            exit_policy_summary: String::new(),
+            family: String::new(),
+        }).collect();
+        ConsensusDocument {
+            network_id: "phinet-test".into(),
+            shared_random: String::new(),
+            srv_commitments: Vec::new(),
+            valid_after: 0,
+            valid_until: u64::MAX,
+            peers,
+            signatures: Vec::new(),
+        }
+    }
+
+    /// The whole pipeline: an HS hosts a one-page site; a client with no
+    /// prior knowledge but the signed descriptor runs `hs_fetch`, which
+    /// resolves the intro point, builds RP + intro circuits through a
+    /// relay mesh, completes the rendezvous handshake, bridges the two
+    /// legs at the RP, sends a GET over the end-to-end channel, and
+    /// recovers the exact bytes the HS served. Exercises every piece
+    /// added in this work: e2e layer, RP data bridge, HS serve path,
+    /// and client collect path.
+    #[tokio::test]
+    async fn hs_fetch_end_to_end_get() {
+        // 6 relays give two node-disjoint 3-hop paths (RP + intro) with
+        // room to spare; the intro path's terminal hop is then swapped
+        // for the HS node itself.
+        let client = node(7200);
+        let hs     = node(7201);
+        let relays: Vec<Arc<PhiNode>> = (0..6).map(|i| node(7210 + i)).collect();
+
+        // Mesh everyone: client, hs, and all relays.
+        let mut all = vec![Arc::clone(&client), Arc::clone(&hs)];
+        all.extend(relays.iter().cloned());
+        full_mesh(&all).await;
+
+        // Spawn the HS rendezvous drain loop (normally started by run()).
+        {
+            let n = Arc::clone(&hs);
+            tokio::spawn(async move { n.hs_rendezvous_drain_loop().await });
+        }
+
+        // HS hosts a site with one page.
+        let svc = hs.register_hs("testsite").await;
+        let hs_id = svc.hs_id.clone();
+        hs.store.create_service(&hs_id, "testsite", "00").await.unwrap();
+        hs.store.put_file(&hs_id, "/index.html", b"hello from phinet HS").await.unwrap();
+
+        // Build the descriptor the way the daemon does: advertise the
+        // HS *node* static key as intro_pub and the HS node id so the
+        // client can target the terminal intro hop at the HS.
+        let mut desc = svc.descriptor(Some(&hs.host), Some(hs.port));
+        desc.intro_pub     = hex::encode(hs.static_pub());
+        desc.intro_node_id = hex::encode(hs.node_id());
+        let desc = crate::hs_identity::sign_descriptor(
+            &svc.identity, desc, crate::hs_identity::current_epoch());
+
+        // Publish it into the client's DHT (in production this arrives
+        // via HsRegister gossip; here we inject directly for determinism).
+        client.dht.put_hs(&desc);
+
+        // Client resolves + fetches "/".
+        let consensus = consensus_of(&relays);
+        let resp = Arc::clone(&client)
+            .hs_fetch(&desc, &[], &consensus, "/")
+            .await
+            .expect("hs_fetch should complete end-to-end");
+
+        assert_eq!(resp.status, 200, "expected 200 OK from HS");
+        assert_eq!(resp.body, b"hello from phinet HS",
+            "client must recover the exact bytes the HS served");
+    }
+
+    /// A response larger than a single relay cell (RELAY_DATA_MAX = 496
+    /// bytes) must be chunked by the HS and reassembled by the client.
+    /// We serve a body well over that limit and check every byte comes
+    /// back intact — exercising the multi-cell path that a one-cell GET
+    /// doesn't.
+    #[tokio::test]
+    async fn hs_fetch_end_to_end_large_body_chunked() {
+        let client = node(7240);
+        let hs     = node(7241);
+        let relays: Vec<Arc<PhiNode>> = (0..6).map(|i| node(7250 + i)).collect();
+
+        let mut all = vec![Arc::clone(&client), Arc::clone(&hs)];
+        all.extend(relays.iter().cloned());
+        full_mesh(&all).await;
+
+        {
+            let n = Arc::clone(&hs);
+            tokio::spawn(async move { n.hs_rendezvous_drain_loop().await });
+        }
+
+        let svc = hs.register_hs("bigsite").await;
+        let hs_id = svc.hs_id.clone();
+        hs.store.create_service(&hs_id, "bigsite", "00").await.unwrap();
+        // ~5 KB body → spans ~11 relay cells after framing.
+        let big: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
+        hs.store.put_file(&hs_id, "/big.bin", &big).await.unwrap();
+
+        let mut desc = svc.descriptor(Some(&hs.host), Some(hs.port));
+        desc.intro_pub     = hex::encode(hs.static_pub());
+        desc.intro_node_id = hex::encode(hs.node_id());
+        let desc = crate::hs_identity::sign_descriptor(
+            &svc.identity, desc, crate::hs_identity::current_epoch());
+        client.dht.put_hs(&desc);
+
+        let consensus = consensus_of(&relays);
+        let resp = match Arc::clone(&client)
+            .hs_fetch(&desc, &[], &consensus, "/big.bin")
+            .await {
+            Ok(r) => r,
+            Err(e) => panic!("hs_fetch(large) failed: {e}"),
+        };
+
+        assert_eq!(resp.status, 200, "large fetch should be 200");
+        assert_eq!(resp.body.len(), big.len(),
+            "reassembled body length must match ({} vs {})", resp.body.len(), big.len());
+        assert_eq!(resp.body, big,
+            "every chunk must reassemble in order, byte-for-byte");
+    }
+
+    /// Two peers dialling each other at the same moment must converge on
+    /// exactly one link, with no orphaned socket left behind.
+    ///
+    /// This is the bug that produced register/disconnect pairs ~1ms apart
+    /// repeating on the 60s maintenance cadence, and four established :7700
+    /// sockets against three peer-map entries on a production relay. The
+    /// duplicate check ran under a read guard, the insert under a write guard
+    /// taken 40 lines later, with an await on the consensus lock in between —
+    /// so two concurrent registrations both saw "no entry", both inserted, and
+    /// the second silently displaced the first. The displaced connection was
+    /// never closed: its reader, writer and padding tasks kept a live socket
+    /// open that no map entry owned, so the remote kept seeing padding, never
+    /// reaped its side, and rejected every redial as a duplicate.
+    ///
+    /// The assertion that matters is the socket count, not the peer count: a
+    /// peer count of one was always true, even while the orphan was running.
+    #[tokio::test]
+    async fn crossed_dials_leave_no_orphan_socket() {
+        let a = node(7061);
+        let b = node(7062);
+
+        let la = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lb = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let aaddr = la.local_addr().unwrap();
+        let baddr = lb.local_addr().unwrap();
+
+        // Both sides accept twice: crossed dials plus the duplicate each
+        // side then makes. An accept that is never used is itself a leak.
+        for (l, n) in [(la, Arc::clone(&a)), (lb, Arc::clone(&b))] {
+            tokio::spawn(async move {
+                loop {
+                    match l.accept().await {
+                        Ok((s, addr)) => {
+                            let n = Arc::clone(&n);
+                            tokio::spawn(async move { let _ = n.handle_incoming(s, addr).await; });
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+
+        // Dial simultaneously, in both directions, twice over — the same
+        // shape as the guard-maintenance dial and the link-maintenance dial
+        // colliding within one tick.
+        let bhost = baddr.ip().to_string();
+        let ahost = aaddr.ip().to_string();
+        let mut dials = Vec::new();
+        for _ in 0..2 {
+            let (n, h, p) = (Arc::clone(&a), bhost.clone(), baddr.port());
+            dials.push(tokio::spawn(async move { n.connect(&h, p).await }));
+            let (n, h, p) = (Arc::clone(&b), ahost.clone(), aaddr.port());
+            dials.push(tokio::spawn(async move { n.connect(&h, p).await }));
+        }
+        for d in dials { let _ = d.await; }
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        // Exactly one peer each way, and it is the same link both ends agree on.
+        assert_eq!(a.all_peers().await.len(), 1,
+                   "A must hold exactly one link to B after crossed dials");
+        assert_eq!(b.all_peers().await.len(), 1,
+                   "B must hold exactly one link to A after crossed dials");
+
+        // The assertion that actually catches the bug. The peer map cannot
+        // show an orphan — it is keyed by node_id, so a displaced-but-running
+        // connection is invisible in it. The live link count can: it counts
+        // sockets, not identities.
+        assert_eq!(a.live_link_count(), 1,
+                   "A has {} live links but 1 peer — a displaced connection is \
+                    still running on a socket no map entry owns",
+                   a.live_link_count());
+        assert_eq!(b.live_link_count(), 1,
+                   "B has {} live links but 1 peer — a displaced connection is \
+                    still running on a socket no map entry owns",
+                   b.live_link_count());
+    }
+
+    /// A link evicted from the peer map must actually be torn down.
+    ///
+    /// Eviction used to be bookkeeping only — the reader, writer and padding
+    /// tasks kept the socket open and kept padding a peer this side had
+    /// forgotten, so the remote never saw silence and never reaped its side.
+    #[tokio::test]
+    async fn reaping_closes_the_socket() {
+        let a = node(7063);
+        let b = node(7064);
+
+        let lb = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let baddr = lb.local_addr().unwrap();
+        {
+            let n = Arc::clone(&b);
+            tokio::spawn(async move {
+                if let Ok((s, addr)) = lb.accept().await {
+                    let _ = n.handle_incoming(s, addr).await;
+                }
+            });
+        }
+        Arc::clone(&a).connect(&baddr.ip().to_string(), baddr.port()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(a.all_peers().await.len(), 1, "precondition: A is linked to B");
+
+        // Force the reap.
+        let now = crate::com::now_secs() + STALE_PEER_SECS + 10;
+        let reaped = a.reap_dead_peers(now).await;
+        assert_eq!(reaped.len(), 1, "the silent peer must be reaped");
+
+        // B must observe the close, not keep believing in a link A has
+        // dropped. Without close() this side of the assertion never fires.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(b.all_peers().await.len(), 0,
+                   "B must see the socket close and drop its own entry");
+    }
+
+    /// A reader exiting must tear down the whole link, not just the map entry.
+    ///
+    /// The half-open case specifically: the read direction dies while the
+    /// write direction stays perfectly writable. The writer and padding tasks
+    /// own the write half, so if they survive a reader exit the socket stays
+    /// open and this node keeps padding a peer it has no entry for. The remote
+    /// never sees silence, never reaps, and rejects every redial as a
+    /// duplicate. The links/peers counter cannot see it either, because the
+    /// reader is exactly the task that already died.
+    ///
+    /// Two independent duplex streams give the asymmetry a real socket close
+    /// cannot: dropping the far end of the READ duplex EOFs the reader while
+    /// the WRITE duplex remains open and drained.
+    #[tokio::test]
+    async fn reader_exit_closes_the_write_side_too() {
+        use tokio::io::{AsyncWriteExt, BufReader, BufWriter};
+
+        let n = node(7067);
+        let peer_cert = PhiCert::generate(CertBits::B256).expect("gen cert");
+        let shared = [7u8; 32];
+
+        let (mut far_write, near_read)  = tokio::io::duplex(8192);  // peer → us
+        let (near_write, mut far_read)  = tokio::io::duplex(8192);  // us → peer
+
+        let info = crate::dht::PeerInfo {
+            node_id:    peer_cert.node_id(),
+            host:       "203.0.113.9".into(),
+            port:       7700,
+            cert:       peer_cert.to_wire(),
+            static_pub: hex::encode([9u8; 32]),
+        };
+        Arc::clone(&n).register_peer(
+            info.clone(),
+            Arc::new(Session::new(&shared, false)),
+            BufReader::new(near_read),
+            BufWriter::new(near_write),
+            None,
+        ).await.unwrap();
+
+        // Keep the write direction drained and open, so nothing the writer
+        // does can fail for lack of a reader.
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let mut buf = [0u8; 4096];
+            while far_read.read(&mut buf).await.map(|k| k > 0).unwrap_or(false) {}
+        });
+
+        let conn = n.peers.read().await.values().next().cloned().unwrap();
+        assert_eq!(n.live_link_count(), 1, "precondition: one live link");
+
+        // EOF the read direction only. The write direction stays open.
+        far_write.shutdown().await.ok();
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        assert_eq!(n.all_peers().await.len(), 0, "the entry must be dropped on EOF");
+        assert_eq!(n.live_link_count(), 0, "the reader must be gone");
+        // The assertion that catches the bug: a surviving writer keeps the
+        // socket open and keeps padding a peer this node has forgotten.
+        assert!(conn.is_closed(),
+                "writer task survived the reader exit — the link is only half \
+                 torn down and this node is still padding a forgotten peer");
+    }
+}

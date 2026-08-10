@@ -1,0 +1,65 @@
+[package]
+name        = "phinet-browser"
+description = "com — ΦNET end-to-end encrypted messenger (Tauri + React)"
+version     = "0.1.0"
+edition     = "2021"
+authors     = ["PHINET Contributors"]
+license     = "MIT"
+
+# Empty [workspace] stops Cargo scanning up to the parent workspace;
+# Tauri builds this crate independently.
+[workspace]
+
+[[bin]]
+name = "phinet-browser"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# No `devtools` in release builds. An inspector in a shipped vault app lets
+# anyone at the machine read the DOM — including whatever decrypted item is
+# on screen — inspect application state, and invoke any registered Tauri
+# command. Re-enable temporarily when debugging, never in what users run.
+tauri              = { version = "2", features = [] }
+tauri-plugin-shell = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-fs     = "2"
+anyhow              = "1"
+
+# Native media playback. WebKitGTK refuses custom schemes as media sources,
+# and routing plaintext through the renderer as a blob is the thing this
+# vault exists to avoid — so video and audio are decoded outside the webview.
+# GTK3 is pinned to the version Tauri already links, or two GTK mainloops end
+# up in one process.
+[target.'cfg(target_os = "linux")'.dependencies]
+# These four must agree on their glib version or nothing type-checks across
+# the boundary. gtk 0.18 is the last GTK3 release and is pinned to glib 0.18,
+# so gstreamer has to be 0.21 — the last series on glib 0.18. Using
+# gstreamer 0.23 (glib 0.20) alongside gtk 0.18 (glib 0.18) puts two
+# incompatible glib versions in one binary, and a `gtk::Widget` from one can
+# never satisfy a `FromValue` bound from the other. The error that produces
+# points at the property call, not at the version skew, which makes it
+# needlessly hard to diagnose.
+gstreamer     = "0.21"
+gstreamer-app = "0.21"
+gtk           = "0.18"
+gdk           = "0.18"
+glib          = "0.18"
+chacha20poly1305   = "0.10"
+argon2             = "0.5"
+rand               = "0.8"
+hex                = "0.4"
+base64             = "0.22"
+uuid               = { version = "1", features = ["v4"] }
+dirs               = "5"
+tokio              = { version = "1", features = ["full"] }
+serde              = { version = "1", features = ["derive"] }
+serde_json         = "1"
+url                = "2"
+tracing            = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"

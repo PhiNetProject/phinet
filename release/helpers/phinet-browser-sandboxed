@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# Run the ΦNET browser inside a bubblewrap sandbox.
+#
+#   sudo apt install bubblewrap
+#   ./phinet-browser-sandboxed
+#
+# ── Why the desktop app is the thing worth sandboxing ────────────────────
+#
+# The daemon parses network data, but it's Rust and its attack surface is
+# code we control. The browser renders untrusted content in WebKitGTK — a
+# large C++ engine, updated on the distribution's schedule rather than ours,
+# whose whole job is executing hostile input. If anything in this project
+# gets exploited, it will be that.
+#
+# Tor Browser's answer is a Firefox fork: they patch the engine itself,
+# disable the JIT at high security levels, and strip fingerprinting surface.
+# None of that is available with WebKitGTK — we don't control the engine. So
+# the realistic defence is containment: assume the renderer can be
+# compromised and make sure a compromised renderer can't reach anything.
+#
+# That's what this does. It is not equivalent to Tor Browser's hardening; it
+# addresses a different half of the problem, and it's worth being clear that
+# the fingerprinting half remains open.
+#
+# ── What the sandbox actually denies ─────────────────────────────────────
+#
+# The filesystem is empty except a read-only /usr, the app itself, and one
+# writable directory. There is no $HOME, no ~/.ssh, no ~/Documents, no
+# access to other users' files, no /proc for other processes. An exploit
+# that lands in the renderer finds a machine with nothing on it.
+set -euo pipefail
+
+APP="${PHINET_BROWSER_BIN:-/usr/local/bin/phinet-browser}"
+DATA="${PHINET_DATA:-$HOME/.phinet}"
+DOWNLOADS="${PHINET_DOWNLOADS:-$HOME/Downloads/phinet}"
+
+command -v bwrap >/dev/null 2>&1 || {
+  echo "bubblewrap not installed. On Debian/Ubuntu: sudo apt install bubblewrap" >&2
+  exit 1
+}
+[ -x "$APP" ] || { echo "browser binary not found at $APP" >&2; exit 1; }
+
+mkdir -p "$DATA" "$DOWNLOADS"
+
+# X11 or Wayland socket — the one hole that has to exist for a GUI app.
+#
+# This is the sandbox's real weakness and it should be stated plainly: X11
+# has no isolation between clients, so anything with the X socket can read
+# other windows' keystrokes. Under Wayland that's not true, and the sandbox
+# is meaningfully stronger. Prefer Wayland if you have it.
+DISPLAY_BINDS=()
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+  DISPLAY_BINDS+=(--ro-bind "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}" "${XDG_RUNTIME_DIR}/${WAYLAND_DISPLAY}")
+else
+  echo "note: running under X11 — the X socket lets any client read other" >&2
+  echo "      windows' input. Wayland gives a materially stronger sandbox." >&2
+  DISPLAY_BINDS+=(--ro-bind /tmp/.X11-unix /tmp/.X11-unix)
+  [ -f "$HOME/.Xauthority" ] && DISPLAY_BINDS+=(--ro-bind "$HOME/.Xauthority" "$HOME/.Xauthority")
+fi
+
+# PulseAudio/PipeWire, only if present — media playback needs it.
+AUDIO_BINDS=()
+if [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native" ]; then
+  AUDIO_BINDS+=(--ro-bind "${XDG_RUNTIME_DIR}/pulse/native" "${XDG_RUNTIME_DIR}/pulse/native")
+fi
+
+exec bwrap \
+  --unshare-pid \
+  --unshare-uts \
+  --unshare-ipc \
+  --unshare-cgroup-try \
+  `# NOT --unshare-net: the app must reach the local daemon. Network access` \
+  `# is the one capability this sandbox deliberately keeps.` \
+  --die-with-parent \
+  --new-session \
+  `# --new-session detaches the controlling terminal, so a compromised` \
+  `# renderer cannot inject keystrokes into the shell that launched it.` \
+  --proc /proc \
+  --dev /dev \
+  --tmpfs /tmp \
+  --ro-bind /usr /usr \
+  --ro-bind /etc/resolv.conf /etc/resolv.conf \
+  --ro-bind /etc/ssl /etc/ssl \
+  --ro-bind /etc/fonts /etc/fonts \
+  --symlink usr/lib /lib \
+  --symlink usr/lib64 /lib64 \
+  --symlink usr/bin /bin \
+  --symlink usr/sbin /sbin \
+  --ro-bind "$APP" "$APP" \
+  `# The only writable paths in the entire filesystem:` \
+  --bind "$DATA" "$DATA" \
+  --bind "$DOWNLOADS" "$DOWNLOADS" \
+  "${DISPLAY_BINDS[@]}" \
+  "${AUDIO_BINDS[@]}" \
+  --setenv HOME "$DATA" \
+  --setenv XDG_DATA_HOME "$DATA/share" \
+  --setenv XDG_CONFIG_HOME "$DATA/config" \
+  --setenv XDG_CACHE_HOME "$DATA/cache" \
+  "$APP" "$@"

@@ -1,0 +1,94 @@
+# Hardened systemd unit for the ΦNET daemon.
+#
+#   sudo install -m644 phinet-daemon.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now phinet-daemon
+#
+# The directives below are the kernel-level half of sandboxing: they shrink
+# what the process can reach if it is ever compromised. They do not make a
+# compromise less likely — that's what the code review, the CSP, and the
+# transcode-before-parse work are for — but they bound the damage.
+#
+# Verify with:  systemd-analyze security phinet-daemon
+#
+# A note on what this cannot do: the daemon needs the network, so
+# `PrivateNetwork=yes` is impossible. Everything else here is about ensuring
+# that network access is the *only* interesting thing it has.
+
+[Unit]
+Description=PhiNet anonymity network daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=phinet
+Group=phinet
+Environment=HOME=/var/lib/phinet
+ExecStart=/usr/local/bin/phinet-daemon
+Restart=on-failure
+RestartSec=5s
+
+# ── Filesystem ──────────────────────────────────────────────────────────
+# The daemon needs exactly one writable directory. Everything else on the
+# system is read-only or invisible to it.
+StateDirectory=phinet
+ReadWritePaths=/var/lib/phinet
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# The private key material lives under /var/lib/phinet; nothing the daemon
+# writes should ever be executable.
+NoExecPaths=/var/lib/phinet
+
+# ── Privilege ───────────────────────────────────────────────────────────
+# The daemon is never root and must never be able to become root, even if an
+# attacker gets a setuid binary onto the filesystem.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateUsers=yes
+RestrictSUIDSGID=yes
+
+# ── Kernel and hardware ─────────────────────────────────────────────────
+# None of these are things a network daemon has any business touching, and
+# several are classic privilege-escalation surfaces.
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+PrivateDevices=yes
+DevicePolicy=closed
+
+# ── Network ─────────────────────────────────────────────────────────────
+# IPv4, IPv6, and Unix sockets (the control socket). Notably absent:
+# AF_NETLINK, AF_PACKET — raw packet access and kernel-interface enumeration
+# are both useful to an attacker and useless to this daemon.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=
+# If this relay only ever talks to known peers, uncomment and enumerate them.
+# Left permissive by default because a relay must reach arbitrary peers.
+
+# ── Execution environment ───────────────────────────────────────────────
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+# Deny whole syscall families that a userspace network daemon never needs.
+# @privileged and @resources are the ones that matter most: they cover
+# module loading, ptrace, and resource-limit manipulation.
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @obsolete @cpu-emulation @debug @mount @swap @raw-io @reboot
+
+# ── Resource bounds ─────────────────────────────────────────────────────
+# A memory leak or a flood shouldn't be able to take the whole machine down.
+LimitNOFILE=65536
+MemoryMax=2G
+TasksMax=512
+
+[Install]
+WantedBy=multi-user.target
