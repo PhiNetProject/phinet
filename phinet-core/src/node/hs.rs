@@ -558,7 +558,7 @@ impl PhiNode {
     /// dispatch in `handle`), so an attacker can't forge descriptors
     /// for an hs_id they don't control.
     pub async fn broadcast_hs(
-        &self,
+        self: &Arc<Self>,
         descriptor: crate::wire::HsDescriptor,
         identity:   &crate::hs_identity::HsIdentity,
     ) {
@@ -580,6 +580,16 @@ impl PhiNode {
             Err(e) => { warn!("hs publish: sealing failed: {e}"); return; }
         };
         self.dht.put_hs(&sealed);
+
+        // Through circuits, so no directory sees which node publishes.
+        if let Some(n) = self.upload_sealed_via_circuits(&signed.hs_id, &sealed).await {
+            info!("hs publish {}: {} directory(ies) accepted it via circuits",
+                  &signed.hs_id[..12.min(signed.hs_id.len())], n);
+            return;
+        }
+        // No consensus to build circuits from: our own links are all there is.
+        warn!("hs publish: no consensus for circuits, publishing over direct links");
+        self.note_direct_hsdir_use();
 
         // Publish to the relays the ring makes responsible, not to everyone.
         // Handing every relay every descriptor is O(network) per republish,

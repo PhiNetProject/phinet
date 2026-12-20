@@ -131,7 +131,7 @@ impl PhiNode {
     /// Tries this period's index, then the previous one, which covers a
     /// service that hasn't republished since the period turned and a small
     /// clock difference.
-    pub async fn lookup_hs_descriptor(&self, hs_id: &str)
+    pub async fn lookup_hs_descriptor(self: &Arc<Self>, hs_id: &str)
         -> Option<crate::wire::HsDescriptor>
     {
         let short = &hs_id[..12.min(hs_id.len())];
@@ -153,10 +153,20 @@ impl PhiNode {
             }
         }
 
-        // 2. ask the directories, this period first.
+        // 2. ask the directories, this period first, through circuits so
+        //    no directory sees who is asking. Direct links only when there
+        //    is no consensus to build circuits from.
         for &e in &epochs[..2] {
             let key = crate::hs_desc::index(&pk, e)?;
-            if let Some(s) = self.query_hs_index(hs_id, &key).await {
+            let got = match self.fetch_sealed_via_circuits(hs_id, &key).await {
+                Some(found) => found,
+                None => {
+                    warn!("hs lookup {short}: no consensus for circuits, asking over direct links");
+                    self.note_direct_hsdir_use();
+                    self.query_hs_index(hs_id, &key).await
+                }
+            };
+            if let Some(s) = got {
                 match crate::hs_desc::open(&s, &pk) {
                     Ok(d) => {
                         info!("hs lookup {short}: resolved descriptor");

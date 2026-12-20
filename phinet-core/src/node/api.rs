@@ -380,7 +380,9 @@ impl PhiNode {
     /// broadcast did.
     pub async fn responsible_hsdirs_for(&self, hs_id: &str) -> Option<Vec<String>> {
         use crate::directory::PeerFlags;
-        let doc = self.cached_consensus.read().await.as_ref()?.clone();
+        // The same document circuits are built from (on --testnet, the
+        // stand-in built from peers).
+        let doc = self.circuit_consensus().await.ok()?;
         let relays: Vec<String> = doc.peers.iter()
             .filter(|p| PeerFlags::from_bits_truncate(p.flags).contains(PeerFlags::RUNNING))
             .map(|p| p.node_id_hex.clone())

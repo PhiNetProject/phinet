@@ -214,6 +214,11 @@ impl PhiNode {
                                         let _ = tx.send(());
                                     }
                                 }
+                                // A directory answering on our circuit.
+                                RelayCommand::HsDescStored | RelayCommand::HsDescData => {
+                                    drop(mgr);
+                                    self.hsdir_reply_chunk(cell.circ_id, &rc.data).await;
+                                }
                                 // Client side: RP confirmed our ESTABLISH_RENDEZVOUS
                                 RelayCommand::RendezvousEstablished => {
                                     debug!("rendezvous established on circ {:?}", cell.circ_id);
@@ -499,6 +504,17 @@ impl PhiNode {
                                         }
                                         Err(e) => debug!("establish_intro: {}", e),
                                     }
+                                }
+
+                                // A service publishing, or a client fetching,
+                                // a descriptor with us as the directory.
+                                RelayCommand::HsDescStore => {
+                                    drop(mgr);
+                                    self.hsdir_store_chunk(from_peer, cell.circ_id, &relay.data).await;
+                                }
+                                RelayCommand::HsDescFetch => {
+                                    drop(mgr);
+                                    self.hsdir_fetch(from_peer, cell.circ_id, &relay.data).await;
                                 }
 
                                 // Client is asking us (as an RP) to hold their
@@ -1347,6 +1363,18 @@ impl PhiNode {
             None => self.hs_consensus.read().await.clone().ok_or_else(|| Error::Handshake(
                 "no consensus to build a rendezvous path from".into()))?,
         };
+        self.path_to_relay(&consensus, rp_node_id).await
+    }
+
+    /// Guard, middle (the build adds a vanguard there for HS circuits), and
+    /// `rp_node_id` last. The target must be listed in `consensus`; its
+    /// address and key come from there, never from whoever named it.
+    pub(super) async fn path_to_relay(
+        &self,
+        consensus: &crate::directory::ConsensusDocument,
+        rp_node_id: &[u8; 32],
+    ) -> Result<Vec<crate::circuit::LinkSpec>> {
+        let consensus = consensus.clone();
         let rp_hex = hex::encode(rp_node_id);
         let rp = consensus.peers.iter().find(|p| p.node_id_hex == rp_hex)
             .ok_or_else(|| Error::Handshake(format!(

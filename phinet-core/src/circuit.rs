@@ -180,6 +180,13 @@ pub enum RelayCommand {
     IntroEstablished      = 38,
     RendezvousEstablished = 39,
     IntroduceAck          = 40,
+    // Directory ops over a circuit (rend-spec-v3 §2.2: services publish
+    // and clients fetch descriptors through circuits, never directly).
+    // Data is chunked: one flag byte (1 = last chunk) then bytes.
+    HsDescStore           = 41,
+    HsDescStored          = 42,
+    HsDescFetch           = 43,
+    HsDescData            = 44,
 }
 
 impl RelayCommand {
@@ -205,6 +212,10 @@ impl RelayCommand {
             38 => Self::IntroEstablished,
             39 => Self::RendezvousEstablished,
             40 => Self::IntroduceAck,
+            41 => Self::HsDescStore,
+            42 => Self::HsDescStored,
+            43 => Self::HsDescFetch,
+            44 => Self::HsDescData,
             _  => return Err(Error::Crypto(format!("unknown relay cmd: {b}"))),
         })
     }

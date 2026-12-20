@@ -503,6 +503,15 @@ pub struct PhiNode {
     pub hs_rx_verify_fail: AtomicU64,
     pub hs_rx_replay:     AtomicU64,
     pub hs_rx_stored:     AtomicU64,
+    /// Descriptor uploads arriving at us as a directory, by circuit,
+    /// reassembled per (previous peer, circuit).
+    hsdir_uploads: std::sync::Mutex<HashMap<([u8; 32], crate::circuit::CircuitId), Vec<u8>>>,
+    /// Our directory circuits awaiting a reply: buffer and waiter.
+    hsdir_waiters: std::sync::Mutex<HashMap<crate::circuit::CircuitId,
+        (Vec<u8>, tokio::sync::oneshot::Sender<Vec<u8>>)>>,
+    /// Publishes and lookups that went over our own links because there
+    /// was no consensus to build circuits from.
+    pub hsdir_direct:     AtomicU64,
 
     /// Exit-side TCP write halves, keyed by (circ_id, stream_id). When
     /// we accept a BEGIN from a client and open a TCP connection, the
@@ -693,6 +702,9 @@ impl PhiNode {
             hs_rx_verify_fail: AtomicU64::new(0),
             hs_rx_replay:      AtomicU64::new(0),
             hs_rx_stored:      AtomicU64::new(0),
+            hsdir_uploads:     std::sync::Mutex::new(HashMap::new()),
+            hsdir_waiters:     std::sync::Mutex::new(HashMap::new()),
+            hsdir_direct:      AtomicU64::new(0),
             replay_cache: {
                 let dir = dirs::home_dir()
                     .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -799,6 +811,7 @@ mod dht;       // DHT lookups, HS descriptor lookup, board
 mod api;       // public node API and circuit-building API
 mod hs;        // hidden-service / rendezvous API
 pub mod hs_stream; // long-lived bidirectional streams to hidden services
+mod hsdir_circ;  // descriptor publish and fetch through circuits
 mod maint;     // background maintenance loops
 
 
@@ -1632,6 +1645,49 @@ mod handshake_tests {
         assert_eq!(got.intro_node_id, hex::encode([0x24u8; 32]));
         assert_eq!(got.intro_host.as_deref(), Some("203.0.113.40"));
         assert!(client.lookup_hs_descriptor("not-an-address").await.is_none());
+    }
+
+    /// With a consensus, a service publishes and a client fetches its
+    /// descriptor through circuits: neither talks to a directory directly.
+    #[tokio::test]
+    async fn descriptors_are_published_and_fetched_through_circuits() {
+        let hs = node(7900);
+        let relays: Vec<Arc<PhiNode>> = (0..6).map(|i| node(7910 + i)).collect();
+        let mut all = vec![Arc::clone(&hs)];
+        all.extend(relays.iter().cloned());
+        full_mesh(&all).await;
+        let consensus = consensus_of(&relays);
+        for n in &all { *n.cached_consensus.write().await = Some(consensus.clone()); }
+
+        let svc = hs.register_hs("viacircuits").await;
+        let mut desc = svc.descriptor(Some("203.0.113.50"), Some(7750));
+        desc.intro_pub = hex::encode([0x51u8; 32]);
+        desc.intro_node_id = hex::encode(relays[0].node_id());
+        hs.broadcast_hs(desc, &svc.identity).await;
+        assert_eq!(hs.hsdir_direct.load(std::sync::atomic::Ordering::Relaxed), 0,
+                   "the service published over its own links");
+
+        let pk = svc.identity.public_key();
+        let key = crate::hs_desc::index(&pk, crate::hs_identity::current_epoch()).unwrap();
+        let dirs = hs.responsible_hsdirs_for(&svc.hs_id).await.expect("a ring");
+        assert!(relays.iter().any(|r| dirs.contains(&hex::encode(r.node_id()))
+                                    && r.dht.get_hs(&key).is_some()),
+                "a responsible directory holds the descriptor");
+
+        // A client that joins afterwards has nothing cached and must ask.
+        let client = node(7901);
+        for r in &relays { link(&client, r).await; }
+        *client.cached_consensus.write().await = Some(consensus.clone());
+        assert!(client.dht.get_hs(&key).is_none());
+        let mut got = None;
+        for _ in 0..3 {
+            got = client.lookup_hs_descriptor(&svc.hs_id).await;
+            if got.is_some() { break; }
+        }
+        let got = got.expect("client resolves the descriptor through a circuit");
+        assert_eq!(got.intro_node_id, hex::encode(relays[0].node_id()));
+        assert_eq!(client.hsdir_direct.load(std::sync::atomic::Ordering::Relaxed), 0,
+                   "the client asked over its own links");
     }
 
     /// The testnet consensus lists this node with its own link key, as a
