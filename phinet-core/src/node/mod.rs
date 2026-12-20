@@ -573,6 +573,9 @@ pub struct PhiNode {
     /// Wrapped in RwLock so operators (and integration tests) can
     /// adjust the policy at runtime without restarting.
     pub exit_policy: RwLock<crate::exit_policy::ExitPolicy>,
+    /// This node's TLS certificate and dialling config: every link runs
+    /// inside TLS, as Tor's do.
+    pub(crate) link_tls: crate::link_tls::LinkTls,
     /// Exit circuits kept per stream-isolation key.
     pub(crate) exit_circuits: exit_stream::ExitCircuits,
     /// Clients waiting on RELAY_RESOLVED, by circuit and stream id.
@@ -774,6 +777,7 @@ impl PhiNode {
             exit_writers:  ARwLock::new(HashMap::new()),
             exit_policy:   RwLock::new(crate::exit_policy::ExitPolicy::default()),
             exit_circuits: Default::default(),
+            link_tls: crate::link_tls::LinkTls::new().expect("link TLS certificate"),
             resolve_waiters: Default::default(),
             high_security: false,
             shutdown:      Arc::new(tokio::sync::Notify::new()),
@@ -1282,6 +1286,40 @@ mod handshake_tests {
         let got = tokio::time::timeout(Duration::from_secs(30), server).await
             .expect("the exit stopped receiving").unwrap();
         assert_eq!(got, TASKS * EACH, "cells were lost on the way");
+    }
+
+    /// A node dialling a peer opens with a TLS ClientHello, and a node
+    /// accepting a link says nothing in the clear before it: no protocol
+    /// banner for a censor to match.
+    #[tokio::test]
+    async fn links_are_tls_from_the_first_byte() {
+        use tokio::io::AsyncReadExt;
+        let a = node(7990);
+        let tap = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tap.local_addr().unwrap().port();
+        let dial = tokio::spawn({
+            let a = Arc::clone(&a);
+            async move { let _ = a.connect("127.0.0.1", port).await; }
+        });
+        let (mut s, _) = tap.accept().await.unwrap();
+        let mut first = [0u8; 3];
+        tokio::time::timeout(Duration::from_secs(5), s.read_exact(&mut first)).await
+            .expect("the dialler sent nothing").unwrap();
+        assert_eq!(first[..2], [0x16, 0x03], "a TLS handshake record");
+        dial.abort();
+
+        let b = node(7991);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn({
+            let b = Arc::clone(&b);
+            async move { let (s, peer) = l.accept().await.unwrap(); let _ = b.handle_incoming(s, peer).await; }
+        });
+        let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0u8; 1];
+        let got = tokio::time::timeout(Duration::from_millis(1500), c.read(&mut buf)).await;
+        assert!(got.is_err(), "the accepting side spoke before any ClientHello");
+        srv.abort();
     }
 
     /// A TCP service at 127.0.0.3 (not the relays' own 127.0.0.1) that
@@ -2164,6 +2202,7 @@ mod handshake_tests {
         });
 
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let stream = crate::link_tls::LinkTls::new().unwrap().connect(stream).await.unwrap();
         let (r, w) = tokio::io::split(stream);
         let mut rd = tokio::io::BufReader::new(r);
         let mut wr = tokio::io::BufWriter::new(w);

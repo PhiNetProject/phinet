@@ -55,6 +55,12 @@ serde_json = "1"
 
 # Networking
 bytes = "1"
+# Link encryption that looks like ordinary TLS (Tor's link layer).
+# ring rather than rustls's default aws-lc-rs: it builds without cmake,
+# which keeps Android and cross builds simple.
+rustls       = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rcgen        = { version = "0.13", default-features = false, features = ["ring", "crypto"] }
 
 # Math / big integers (v2 certs)
 num-bigint  = { version = "0.4", features = ["rand"] }

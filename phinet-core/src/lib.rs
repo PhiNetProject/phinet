@@ -40,6 +40,7 @@ pub mod board;
 pub mod node;
 pub mod directory;
 pub mod transport;
+pub mod link_tls;
 pub mod path_bias;
 pub mod path_select;
 pub mod consensus_fetch;

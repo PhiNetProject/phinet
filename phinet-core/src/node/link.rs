@@ -254,6 +254,10 @@ impl PhiNode {
         }
         // From here on the slot is held, so every exit path must release it.
         let _conn_slot = ConnSlot { node: Arc::clone(&self), ip: peer_ip };
+        // The link runs inside TLS, so on the wire it is an ordinary TLS
+        // session (tor-spec §2). See link_tls for why any certificate is fine.
+        let stream = time::timeout(HANDSHAKE_TIMEOUT, self.link_tls.accept(stream)).await
+            .map_err(|_| Error::Handshake("tls timeout".into()))??;
         // Use tokio::io::split (works on any Unpin AsyncRead+AsyncWrite)
         // instead of TcpStream::into_split. The latter is only on
         // OwnedReadHalf/OwnedWriteHalf which are TCP-specific. Going
@@ -356,6 +360,8 @@ impl PhiNode {
         // gets the obfuscated bytes-on-wire here transparently.
         let stream = self.transport.dial(host, port).await
             .map_err(|e| Error::Handshake(format!("transport dial: {e}")))?;
+        let stream = time::timeout(HANDSHAKE_TIMEOUT, self.link_tls.connect(stream)).await
+            .map_err(|_| Error::Handshake("tls timeout".into()))??;
         let (r, w)  = tokio::io::split(stream);
         let mut rd  = BufReader::new(r);
         let mut wr  = BufWriter::new(w);
@@ -419,6 +425,7 @@ impl PhiNode {
             Ok(Ok(s)) => s,
             _ => return None,
         };
+        let stream = time::timeout(HANDSHAKE_TIMEOUT, self.link_tls.connect(stream)).await.ok()?.ok()?;
         let (r, w) = tokio::io::split(stream);
         let mut rd = BufReader::new(r);
         let mut wr = BufWriter::new(w);
