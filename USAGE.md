@@ -83,6 +83,17 @@ phi status
 
 ---
 
+### Consensus: signed, or an explicit testnet
+
+Circuits are built only from the threshold-signed consensus of the
+authorities you pass with `--trusted-authority` (fetched with
+`--consensus-url` or `--consensus-path`). A small private network with no
+authorities must say so: start every daemon with `--testnet`, and circuits
+use a stand-in consensus built from connected peers. `--testnet` can't be
+combined with `--trusted-authority`.
+
+---
+
 ## Sites (hidden services)
 
 ### Create

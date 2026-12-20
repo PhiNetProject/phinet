@@ -9,7 +9,7 @@ procs = []
 def start(i, extra):
     home = f"{BASE}/n{i}"; os.makedirs(home, exist_ok=True)
     env = dict(os.environ, HOME=home)
-    args = [BIN] + (["--verbose"] if os.environ.get("V") else []) + ["--host", f"127.{i+1}.0.1", "--port", str(17700+i), "--ctl-port", str(17810+10*i)] + extra
+    args = [BIN] + (["--verbose"] if os.environ.get("V") else []) + ["--testnet", "--host", f"127.{i+1}.0.1", "--port", str(17700+i), "--ctl-port", str(17810+10*i)] + extra
     p = subprocess.Popen(args, env=env, stdout=open(f"{home}/log","w"), stderr=subprocess.STDOUT)
     procs.append(p); return home
 def ctl(i, home, cmd, **kw):

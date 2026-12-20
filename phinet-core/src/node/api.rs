@@ -96,6 +96,55 @@ impl PhiNode {
         }
     }
 
+    /// The consensus to build circuits from.
+    ///
+    /// Normally only the verified, threshold-signed consensus. A node started
+    /// as an isolated test network (`unsigned_testnet`) with no signed
+    /// consensus instead gets a stand-in built from its connected peers,
+    /// every one flagged for every position. That stand-in trusts whatever
+    /// connected and the keys it claimed, which is why nothing else may use
+    /// it (dir-spec section 5: clients build circuits only from a consensus
+    /// signed by their authorities).
+    pub async fn circuit_consensus(&self)
+        -> std::result::Result<crate::directory::ConsensusDocument, String>
+    {
+        use crate::directory::{ConsensusDocument, PeerEntry, PeerFlags};
+        if let Some(c) = self.cached_consensus.read().await.clone() {
+            return Ok(c);
+        }
+        if !self.unsigned_testnet.load(Ordering::Relaxed) {
+            return Err("no signed consensus yet: check --trusted-authority and \
+                        --consensus-url (or start an isolated network with --testnet)".into());
+        }
+        let peers = self.peers_snapshot().await;
+        if peers.len() < 3 {
+            return Err(format!(
+                "testnet: no consensus and only {} peer(s); need at least 3 relays",
+                peers.len()));
+        }
+        let flags = (PeerFlags::STABLE | PeerFlags::FAST | PeerFlags::GUARD
+                     | PeerFlags::EXIT | PeerFlags::RUNNING | PeerFlags::VALID).bits();
+        let peers = peers.iter().map(|p| PeerEntry {
+            family:         String::new(),
+            node_id_hex:    hex::encode(p.node_id),
+            host:           p.host.clone(),
+            port:           p.port,
+            static_pub_hex: p.static_pub.clone(),
+            flags,
+            bandwidth_kbs:  1000,
+            exit_policy_summary: String::new(),
+        }).collect();
+        Ok(ConsensusDocument {
+            network_id:      "phinet-local".to_string(),
+            shared_random:   String::new(),
+            srv_commitments: Vec::new(),
+            valid_after:     0,
+            valid_until:     u64::MAX,
+            peers,
+            signatures:      Vec::new(),
+        })
+    }
+
     pub async fn register_hs(&self, name: &str) -> Arc<crate::hidden_service::HiddenService> {
         let cert = self.cert.read().unwrap().clone();
         self.hs_mgr.register(&cert, name).await

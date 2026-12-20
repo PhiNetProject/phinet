@@ -829,48 +829,16 @@ async fn dispatch(req: &Req, node: &Arc<PhiNode>) -> Resp {
                         }));
                     };
 
-                    // Prefer the verified cached consensus; fall back to
-                    // an ad-hoc one built from connected peers (matches
-                    // the auto_circuit idiom for small private networks).
-                    use phinet_core::directory::{ConsensusDocument, PeerEntry, PeerFlags};
-                    let consensus = match node.cached_consensus.read().await.clone() {
-                        Some(c) => c,
-                        None => {
-                            let peers = node.peers_snapshot().await;
-                            if peers.len() < 3 {
-                                return Resp::ok(serde_json::json!({
-                                    "status":  503,
-                                    "headers": { "Content-Type": "text/html" },
-                                    "body_b64": hex::encode(format!(
-                                        "<h1>No consensus and only {} peer(s)</h1>\
-                                         <p>Need \u{2265}3 relays to build rendezvous circuits.</p>",
-                                        peers.len()).as_bytes()),
-                                }));
-                            }
-                            let entries: Vec<PeerEntry> = peers.iter().map(|p| PeerEntry {
-                                // The peer table doesn't carry family; only
-                                // an operator's own authority can declare it.
-                                family:         String::new(),
-                                node_id_hex:    hex::encode(p.node_id),
-                                host:           p.host.clone(),
-                                port:           p.port,
-                                static_pub_hex: p.static_pub.clone(),
-                                flags: (PeerFlags::STABLE | PeerFlags::FAST
-                                        | PeerFlags::GUARD | PeerFlags::EXIT
-                                        | PeerFlags::RUNNING | PeerFlags::VALID).bits(),
-                                bandwidth_kbs: 1000,
-                                exit_policy_summary: String::new(),
-                            }).collect();
-                            ConsensusDocument {
-                                network_id: "phinet-local".to_string(),
-                                shared_random: String::new(),
-                                srv_commitments: Vec::new(),
-                                valid_after: 0,
-                                valid_until: u64::MAX,
-                                peers: entries,
-                                signatures: Vec::new(),
-                            }
-                        }
+                    // Only the signed consensus (or, on an isolated
+                    // --testnet, the stand-in built from peers).
+                    let consensus = match node.circuit_consensus().await {
+                        Ok(c) => c,
+                        Err(e) => return Resp::ok(serde_json::json!({
+                            "status":  503,
+                            "headers": { "Content-Type": "text/html" },
+                            "body_b64": hex::encode(format!(
+                                "<h1>No consensus</h1><p>{e}</p>").as_bytes()),
+                        })),
                     };
 
                     // Public services need no client secrets. Client-auth
@@ -1120,7 +1088,7 @@ async fn dispatch(req: &Req, node: &Arc<PhiNode>) -> Resp {
             // The selector picks 3 hops weighted by bandwidth, with
             // /16 subnet diversity, GUARD/EXIT flag constraints, and
             // self-exclusion. Returns the constructed circuit ID.
-            use phinet_core::directory::{ConsensusDocument, PeerEntry, PeerFlags};
+            use phinet_core::directory::ConsensusDocument;
             use phinet_core::path_select::{select_path, PathError};
 
             let consensus = if let Some(path) = req.text.as_deref() {
@@ -1134,39 +1102,10 @@ async fn dispatch(req: &Req, node: &Arc<PhiNode>) -> Resp {
                         &format!("could not load/parse consensus from {path}")),
                 }
             } else {
-                // Construct an ad-hoc consensus from connected peers.
-                // Every peer gets STABLE+FAST+GUARD+EXIT+RUNNING+VALID
-                // because in a small private network every peer is
-                // expected to do everything. Bandwidth is set to 1000
-                // for all peers (uniform random selection).
-                let peers = node.peers_snapshot().await;
-                if peers.len() < 3 {
-                    return Resp::err(&format!(
-                        "auto_circuit: need ≥3 connected peers, have {}",
-                        peers.len()));
-                }
-                let entries: Vec<PeerEntry> = peers.iter().map(|p| {
-                    PeerEntry {
-                        family:         String::new(),
-                        node_id_hex:    hex::encode(p.node_id),
-                        host:           p.host.clone(),
-                        port:           p.port,
-                        static_pub_hex: p.static_pub.clone(),
-                        flags: (PeerFlags::STABLE | PeerFlags::FAST
-                                | PeerFlags::GUARD | PeerFlags::EXIT
-                                | PeerFlags::RUNNING | PeerFlags::VALID).bits(),
-                        bandwidth_kbs: 1000,
-                        exit_policy_summary: String::new(),
-                    }
-                }).collect();
-                ConsensusDocument {
-                    network_id: "phinet-local".to_string(),
-                    shared_random: String::new(),
-                    srv_commitments: Vec::new(),
-                    valid_after: 0,
-                    valid_until: u64::MAX,
-                    peers: entries,
-                    signatures: Vec::new(),
+                // The signed consensus, or the --testnet stand-in.
+                match node.circuit_consensus().await {
+                    Ok(c) => c,
+                    Err(e) => return Resp::err(&format!("auto_circuit: {e}")),
                 }
             };
 
@@ -1702,6 +1641,7 @@ async fn main() -> Result<()> {
     let mut _high_sec      = false;
     let mut verbose       = false;
     let mut client_only   = false;
+    let mut testnet       = false;
     let mut trusted_auths = Vec::<[u8; 32]>::new();
     let mut family: String = String::new();
     let mut dos_protection = false;
@@ -1782,6 +1722,11 @@ async fn main() -> Result<()> {
             // circuits and HS fetch still work; this node just
             // doesn't accept inbound connections.
             "--client-only"     => client_only = true,
+            // Isolated test network with no directory authorities: build
+            // circuits from the connected peers. Refused alongside
+            // --trusted-authority, so a production node can't drift into
+            // trusting an unsigned peer list.
+            "--testnet"         => testnet = true,
 
             // Add a trusted directory authority by hex-encoded
             // Ed25519 public key (32 bytes = 64 hex chars). Repeat
@@ -2013,6 +1958,17 @@ async fn main() -> Result<()> {
     // Apply --client-only flag.
     if client_only {
         node.client_only.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    if testnet {
+        if !trusted_auths.is_empty() {
+            eprintln!("--testnet builds circuits from an unsigned peer list and \
+                       can't be combined with --trusted-authority");
+            std::process::exit(2);
+        }
+        warn!("--testnet: circuits use an unsigned consensus built from connected \
+               peers. Never run a real network this way.");
+        node.unsigned_testnet.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     // Populate trusted directory authorities. Without at least one,

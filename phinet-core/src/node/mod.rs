@@ -576,6 +576,10 @@ pub struct PhiNode {
     ///
     /// Default: false (participate as a relay).
     pub client_only: std::sync::atomic::AtomicBool,
+    /// Isolated test network: with no signed consensus, build circuits from
+    /// an unsigned stand-in made of the connected peers. Off by default and
+    /// never set alongside trusted authorities; see `circuit_consensus`.
+    pub unsigned_testnet: std::sync::atomic::AtomicBool,
 
     /// Trusted directory-authority Ed25519 public keys. Used by
     /// `verify_consensus` to decide which signatures count toward
@@ -709,6 +713,7 @@ impl PhiNode {
             link_count:    Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             transport: Arc::new(crate::transport::PlainTcp),
             client_only:         std::sync::atomic::AtomicBool::new(false),
+            unsigned_testnet:    std::sync::atomic::AtomicBool::new(false),
             trusted_authorities: tokio::sync::RwLock::new(Vec::new()),
             cached_consensus:    tokio::sync::RwLock::new(None),
             com_inbox:           ARwLock::new(crate::com::Inbox::new()),
@@ -1800,6 +1805,27 @@ mod handshake_tests {
         let err = hs.hs_rendezvous_path(&[0xee; 32]).await
             .expect_err("an RP outside the consensus must be refused");
         assert!(err.to_string().contains("not a consensus relay"), "{err}");
+    }
+
+    /// With no signed consensus, circuits must not be built from the peer
+    /// table: that "consensus" lists whatever connected, with self-claimed
+    /// keys and every flag. Only a node explicitly started as an isolated
+    /// test network may do so.
+    #[tokio::test]
+    async fn no_unsigned_consensus_outside_a_testnet() {
+        let me = node(7640);
+        let others: Vec<Arc<PhiNode>> = (0..3).map(|i| node(7641 + i)).collect();
+        for o in &others { link(&me, o).await; }
+        assert!(me.cached_consensus.read().await.is_none());
+
+        let err = me.circuit_consensus().await
+            .expect_err("no signed consensus and not a testnet: must refuse");
+        assert!(err.contains("no signed consensus"), "{err}");
+
+        me.unsigned_testnet.store(true, std::sync::atomic::Ordering::Relaxed);
+        let c = me.circuit_consensus().await.expect("testnet may use its peers");
+        assert_eq!(c.peers.len(), 3);
+        assert!(c.signatures.is_empty());
     }
 
     /// A response larger than a single relay cell (RELAY_DATA_MAX = 496

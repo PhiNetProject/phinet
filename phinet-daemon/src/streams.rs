@@ -9,7 +9,7 @@
 //!   service(s) this node hosts are connected to a local TCP service (the
 //!   counterpart of Tor's HiddenServicePort).
 
-use phinet_core::directory::{ConsensusDocument, PeerEntry, PeerFlags};
+use phinet_core::directory::ConsensusDocument;
 use phinet_core::node::hs_stream::{HsStream, HsStreamReader, HsStreamWriter};
 use phinet_core::node::PhiNode;
 use std::net::SocketAddr;
@@ -24,37 +24,9 @@ use tracing::{debug, info, warn};
 pub const CONNECT_ATTEMPTS: u32 = 4;
 
 /// The consensus a client builds circuits from: the verified cached one,
-/// or (small private networks) one built from connected peers.
+/// or on a `--testnet` node a stand-in built from connected peers.
 pub async fn client_consensus(node: &Arc<PhiNode>) -> Result<ConsensusDocument, String> {
-    if let Some(c) = node.cached_consensus.read().await.clone() {
-        return Ok(c);
-    }
-    let peers = node.peers_snapshot().await;
-    if peers.len() < 3 {
-        return Err(format!("no consensus and only {} peer(s); need at least 3 relays", peers.len()));
-    }
-    let entries: Vec<PeerEntry> = peers
-        .iter()
-        .map(|p| PeerEntry {
-            family: String::new(),
-            node_id_hex: hex::encode(p.node_id),
-            host: p.host.clone(),
-            port: p.port,
-            static_pub_hex: p.static_pub.clone(),
-            flags: (PeerFlags::STABLE | PeerFlags::FAST | PeerFlags::GUARD | PeerFlags::EXIT | PeerFlags::RUNNING | PeerFlags::VALID).bits(),
-            bandwidth_kbs: 1000,
-            exit_policy_summary: String::new(),
-        })
-        .collect();
-    Ok(ConsensusDocument {
-        network_id: "phinet-local".to_string(),
-        shared_random: String::new(),
-        srv_commitments: Vec::new(),
-        valid_after: 0,
-        valid_until: u64::MAX,
-        peers: entries,
-        signatures: Vec::new(),
-    })
+    node.circuit_consensus().await
 }
 
 /// `<hs_id>.phinet` → hs_id. Accepts the current 64-hex ids
