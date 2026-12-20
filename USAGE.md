@@ -431,6 +431,9 @@ Library API (`phinet_core::node::hs_stream`): `listen_hs_streams(port)`,
 `hs_connect(descriptor, secrets, consensus, port)`, and `HsStream` with
 `send`, `recv`, `split`, `close`.
 
-Limits: end-to-end cells are not flow-controlled (as for page fetches), so
-a fast sender is not slowed by a slow receiver; streams suit low-volume
-protocols. A node hosting several services shares one set of virtual ports.
+Streams are flow-controlled end to end, as Tor's are: each side may have
+500 cells (about 250 KB) unacknowledged, the reader acknowledges what its
+application has read, and a slow reader holds the sender back rather than
+filling memory. Both ends need this build; against an older peer a sender
+stops after 250 KB. Page fetches are not windowed. A node hosting several
+services shares one set of virtual ports.

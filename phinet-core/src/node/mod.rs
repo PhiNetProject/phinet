@@ -500,7 +500,7 @@ pub struct PhiNode {
     /// delivered here instead of to a fetch collector. See `hs_stream`.
     hs_streams: ARwLock<HashMap<
         crate::circuit::CircuitId,
-        tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        hs_stream::HsStreamEntry,
     >>,
 
     /// Hidden-service side: acceptors for streams, by virtual port.
@@ -2408,6 +2408,35 @@ mod handshake_tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(client.hs_stream_count().await, 0);
         assert_eq!(hs.hs_stream_count().await, 0, "service side released too");
+    }
+
+    /// A sender is held at its window while nobody reads, then everything
+    /// arrives intact once the reader catches up: the receive side is
+    /// bounded instead of buffering whatever the peer sends.
+    #[tokio::test]
+    async fn hs_stream_sender_waits_for_a_slow_reader() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (client, hs, desc, consensus) = stream_setup(7390).await;
+        let mut incoming = hs.listen_hs_streams(8).await;
+        let blob: Vec<u8> = (0..1200 * 496).map(|i| (i % 251) as u8).collect();
+        let done = Arc::new(AtomicBool::new(false));
+        let (b2, d2) = (blob.clone(), Arc::clone(&done));
+        let server = tokio::spawn(async move {
+            let s = incoming.recv().await.expect("stream accepted");
+            s.send(&b2).await.expect("send completes once the reader reads");
+            d2.store(true, Ordering::SeqCst);
+            s
+        });
+        let s = connect_retry(&client, &desc, &consensus, 8).await.unwrap();
+        let (mut r, _w) = s.split();
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(!done.load(Ordering::SeqCst),
+            "the sender ran past its window while nothing was read");
+        let got = read_n(&mut r, blob.len()).await;
+        assert_eq!(got.len(), blob.len(), "every byte arrived");
+        assert_eq!(got, blob, "in order, byte for byte");
+        let _s = tokio::time::timeout(Duration::from_secs(30), server).await
+            .expect("sender finished").unwrap();
     }
 
     /// The service ending the stream closes the client's reader.

@@ -308,6 +308,12 @@ impl PhiNode {
                                         ).await;
                                     }
                                 }
+                                RelayCommand::SendMe if _hop == usize::MAX => {
+                                    // End to end on a rendezvous circuit: the
+                                    // other side read a batch of a stream.
+                                    drop(mgr);
+                                    self.hs_stream_sendme(cell.circ_id).await;
+                                }
                                 RelayCommand::SendMe => {
                                     // stream_id == 0 is a circuit-
                                     // level SENDME, refilling the
