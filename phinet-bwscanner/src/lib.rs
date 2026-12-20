@@ -29,6 +29,55 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
+/// The relays this authority votes on: what the relays themselves declared
+/// in signed descriptors, plus the relays already in the consensus.
+///
+/// Votes used to re-measure the served consensus and nothing else, so a new
+/// relay could only enter through a hand-built genesis, and a relay's
+/// address and keys came from whatever the consensus already said. Now a
+/// relay announces itself (dir-spec §2): any relay whose descriptor verifies
+/// is a candidate, and where a descriptor exists its address, ntor key,
+/// family and exit policy are taken from what the relay signed. Measurement
+/// still decides whether it runs, and flag history whether it's trusted.
+///
+/// Relays in the consensus with no fresh descriptor stay candidates so a
+/// gossip gap doesn't empty the network; they keep their listed fields.
+pub fn candidates(
+    consensus: &[PeerEntry],
+    descriptors: &[phinet_core::relay_desc::RelayDescriptor],
+    now: u64,
+) -> Vec<PeerEntry> {
+    let mut by_id: HashMap<String, PeerEntry> = consensus.iter()
+        .map(|p| (p.node_id_hex.clone(), p.clone())).collect();
+    // Newest valid descriptor per relay.
+    let mut best: HashMap<&str, &phinet_core::relay_desc::RelayDescriptor> = HashMap::new();
+    for d in descriptors {
+        if let Err(e) = phinet_core::relay_desc::verify(d, now) {
+            tracing::debug!("ignoring descriptor for {}: {:?}",
+                &d.node_id_hex[..12.min(d.node_id_hex.len())], e);
+            continue;
+        }
+        let keep = best.get(d.node_id_hex.as_str()).map_or(true, |b| d.published > b.published);
+        if keep { best.insert(d.node_id_hex.as_str(), d); }
+    }
+    for d in best.into_values() {
+        let e = by_id.entry(d.node_id_hex.clone()).or_insert_with(|| PeerEntry {
+            node_id_hex: d.node_id_hex.clone(),
+            host: String::new(), port: 0, static_pub_hex: String::new(),
+            flags: 0, bandwidth_kbs: 0,
+            exit_policy_summary: String::new(), family: String::new(),
+        });
+        e.host = d.host.clone();
+        e.port = d.port;
+        e.static_pub_hex = d.static_pub_hex.clone();
+        e.family = d.family.clone();
+        e.exit_policy_summary = d.exit_policy_summary.clone();
+    }
+    let mut out: Vec<PeerEntry> = by_id.into_values().collect();
+    out.sort_by(|a, b| a.node_id_hex.cmp(&b.node_id_hex));
+    out
+}
+
 /// Configuration for a scan run.
 #[derive(Clone, Debug)]
 pub struct ScanConfig {
@@ -253,6 +302,14 @@ impl Scanner {
             tracing::warn!("could not save relay history to {}: {e}", hist_path.display());
         }
 
+        // Leave out a relay that failed this scan and wasn't already listed
+        // as running: an address that announced itself but can't be reached
+        // doesn't belong in a public list (dir-spec: authorities list the
+        // relays they believe are running).
+        let running = phinet_core::directory::PeerFlags::RUNNING.bits();
+        let relays: Vec<&PeerEntry> = relays.iter().filter(|p| {
+            measurements.get(&p.node_id_hex).map_or(false, |m| m.success) || p.flags & running != 0
+        }).collect();
         let mut peers: Vec<PeerEntry> = relays.iter().map(|p| {
             let measured_bw = measurements.get(&p.node_id_hex).map(|m| m.bw_kbs).unwrap_or(0);
             PeerEntry {
@@ -391,6 +448,66 @@ mod tests {
             exit_policy_summary: String::new(),
             family: String::new(),
         }
+    }
+
+    fn signed(k: &ed25519_dalek::SigningKey, host: &str, published: u64)
+        -> phinet_core::relay_desc::RelayDescriptor
+    {
+        let id = hex::encode(phinet_core::identity::node_id(&k.verifying_key().to_bytes()));
+        phinet_core::relay_desc::build(k, id, host.into(), 7701, "cd".repeat(32),
+            None, "accept *:443".into(), published)
+    }
+
+    #[test]
+    fn candidates_take_what_the_relay_signed_and_admit_newcomers() {
+        let now = 1_800_000_000;
+        let old_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let new_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let old = signed(&old_key, "198.51.100.7", now - 60);
+        let listed = PeerEntry { node_id_hex: old.node_id_hex.clone(), ..peer("x") };
+        let fresh = signed(&new_key, "198.51.100.8", now - 60);
+
+        // A forged copy (another relay's id, signed by a different key) and
+        // an expired one are ignored.
+        let mut forged = signed(&new_key, "203.0.113.66", now - 30);
+        forged.node_id_hex = old.node_id_hex.clone();
+        let stale = signed(&old_key, "203.0.113.67",
+            now - phinet_core::relay_desc::DESC_LIFETIME_SECS - 10);
+
+        let c = candidates(&[listed.clone()], &[old.clone(), fresh.clone(), forged, stale], now);
+        assert_eq!(c.len(), 2, "the listed relay and the newcomer");
+        let a = c.iter().find(|p| p.node_id_hex == old.node_id_hex).unwrap();
+        assert_eq!(a.host, "198.51.100.7", "address from the relay's own descriptor");
+        assert_eq!(a.port, 7701);
+        assert_eq!(a.static_pub_hex, "cd".repeat(32));
+        assert_eq!(a.exit_policy_summary, "accept *:443");
+        assert_eq!(a.flags, listed.flags, "flags are the authority's, not the relay's");
+        let b = c.iter().find(|p| p.node_id_hex == fresh.node_id_hex).unwrap();
+        assert_eq!(b.host, "198.51.100.8");
+        assert_eq!(b.flags, 0);
+
+        // With no descriptors, the consensus is voted on as before.
+        assert_eq!(candidates(&[listed.clone()], &[], now), vec![listed]);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_newcomer_is_left_out_of_the_vote() {
+        let mut newcomer = peer("dd");
+        newcomer.flags = 0;
+        let mut unreachable = HashSet::new();
+        unreachable.insert("dd".to_string());
+        unreachable.insert("ee".to_string());
+        let transport = MockTransport {
+            observations: [("aa".to_string(), 500)].into_iter().collect(),
+            unreachable, calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let scanner = Scanner::new(Box::new(transport), ScanConfig::default());
+        let auth = DirectoryAuthority::generate("phinet-test");
+        // "ee" was listed as running and failed this once: it stays listed
+        // (and loses RUNNING through its history), as before.
+        let vote = scanner.run(&[peer("aa"), newcomer, peer("ee")], &auth).await;
+        let ids: Vec<&str> = vote.peers.iter().map(|p| p.node_id_hex.as_str()).collect();
+        assert_eq!(ids, ["aa", "ee"]);
     }
 
     /// Scans in tests must not write the real authority state file.

@@ -495,7 +495,12 @@ impl PhiNode {
     }
 
     /// This relay's own descriptor, signed with its identity key.
+    ///
+    /// A client-only node has none: a descriptor announces a relay to the
+    /// authorities, and a client that sent one would be voted into the
+    /// public consensus under its own address.
     pub fn my_descriptor(&self) -> Option<crate::relay_desc::RelayDescriptor> {
+        if self.client_only.load(Ordering::Relaxed) { return None; }
         Some(crate::relay_desc::build(
             &self.identity,
             self.node_id_hex(),
@@ -547,6 +552,29 @@ impl PhiNode {
                        &d.node_id_hex[..12.min(d.node_id_hex.len())], e);
                 false
             }
+        }
+    }
+
+    /// Re-sign this relay's descriptor and send it to every peer, which
+    /// gossips it on. Also stored locally, so an authority's own scanner
+    /// sees its own relay the same way it sees everyone else's.
+    pub async fn republish_descriptor(&self) {
+        let Some(d) = self.my_descriptor() else { return };
+        self.accept_descriptor(d.clone());
+        for p in self.peer_conns().await {
+            p.try_send_msg(&Message::RelayDesc(d.clone()));
+        }
+    }
+
+    pub(super) async fn relay_desc_republish_loop(self: Arc<Self>) {
+        let every = Duration::from_secs(crate::relay_desc::REPUBLISH_SECS);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(every) => {}
+                _ = self.shutdown.notified() => break,
+            }
+            if self.is_shutting_down() { break; }
+            self.republish_descriptor().await;
         }
     }
 

@@ -1776,6 +1776,42 @@ mod handshake_tests {
         assert_eq!(hs.hs_last_intro_effort.load(Ordering::Relaxed), 300);
     }
 
+    /// A client-only node announces nothing to the authorities; a relay
+    /// re-sends its descriptor to its peers, who keep the newer copy.
+    #[tokio::test]
+    async fn relays_republish_descriptors_and_clients_publish_none() {
+        use std::sync::atomic::Ordering;
+        let relay = node(7950);
+        let peer = node(7951);
+        let client = node(7952);
+        client.client_only.store(true, Ordering::Relaxed);
+        assert!(client.my_descriptor().is_none());
+        assert!(relay.my_descriptor().is_some());
+
+        for n in [&relay, &peer] {
+            let n = Arc::clone(n);
+            tokio::spawn(async move { let _ = n.run().await; });
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Arc::clone(&relay).connect("127.0.0.1", 7951).await.unwrap();
+        let held = |n: &Arc<PhiNode>, id: &str| n.known_descriptors().into_iter()
+            .find(|d| d.node_id_hex == id).map(|d| d.published);
+        let id = relay.node_id_hex();
+        for _ in 0..50 {
+            if held(&peer, &id).is_some() { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let first = held(&peer, &id).expect("descriptor sent on the new link");
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        relay.republish_descriptor().await;
+        for _ in 0..50 {
+            if held(&peer, &id) > Some(first) { break; }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(held(&peer, &id) > Some(first), "republished descriptor reached the peer");
+        assert!(held(&relay, &id).is_some(), "a relay holds its own descriptor too");
+    }
+
     /// The testnet consensus lists this node with its own link key, as a
     /// signed one would. A client whose relay is a service's intro point
     /// needs that entry to build the intro hop with the right ntor key.

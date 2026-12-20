@@ -70,6 +70,10 @@ impl PhiNode {
             tokio::spawn(async move { n.hs_republish_loop().await });
         }
         {
+            let n = Arc::clone(&self);
+            tokio::spawn(async move { n.relay_desc_republish_loop().await });
+        }
+        {
             // Keep circuits warm so a fetch doesn't start with three
             // handshakes the user has to sit through.
             let n = Arc::clone(&self);

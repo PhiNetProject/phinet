@@ -771,6 +771,10 @@ async fn dispatch(req: &Req, node: &Arc<PhiNode>) -> Resp {
                     "exit_policy_summary": d.exit_policy_summary,
                     "host":    d.host,
                     "port":    d.port,
+                    // The whole signed document, so an authority's scanner
+                    // checks the relay's own signature, not this daemon's
+                    // summary of it.
+                    "signed":  d,
                 })).collect::<Vec<_>>(),
                 "guards":    node.guard_stats().iter().map(|(g, st)| serde_json::json!({
                     "guard":     g,
@@ -1259,6 +1263,17 @@ async fn dispatch(req: &Req, node: &Arc<PhiNode>) -> Resp {
                         return Resp::err("bw_measure: the consensus lists a different \
                                           static key than this relay proves");
                     }
+                }
+            }
+            // The vote lists the key from the relay's own descriptor when it
+            // has one, so that is the key measured here: a relay whose
+            // descriptor names a key it doesn't hold isn't measured.
+            if let Some(d) = node.known_descriptors().into_iter()
+                .find(|d| d.node_id_hex == hex::encode(target_id))
+            {
+                if d.static_pub_hex != target_peer.static_pub {
+                    return Resp::err("bw_measure: the relay's descriptor names a different \
+                                      static key than it proves");
                 }
             }
             let target_pub = match hex::decode(&target_peer.static_pub) {

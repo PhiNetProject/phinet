@@ -95,6 +95,8 @@ Notes on the flags:
 - **No authority flags** — a plain relay never runs vote/merge/combine. Those
   stay on your three authority boxes only. Don't add the bwscanner timers here.
 
+A new relay doesn't need adding to a genesis file. It signs a descriptor (address, ntor key, family, exit policy) and sends it to its peers when a link comes up and again every 12 hours; the descriptor spreads to the authorities' daemons, and each authority's next scan measures every relay that announced itself. The relay is listed once more than half of the authorities have reached it. Client-only nodes (`--client-only`) send no descriptor.
+
 A new relay is RUNNING, FAST and usable as a middle hop once the authorities reach it, but it only becomes STABLE and GUARD after it has stayed up as long as the network's median relay (capped at 5 days for STABLE and 8 days for GUARD) with at least 98% weighted uptime. Each authority keeps that history in `relay_history.json` next to its identity.
 
 ## 4. Start and verify

@@ -70,6 +70,14 @@ use serde::{Deserialize, Serialize};
 /// a change the operator made deliberately.
 pub const DESC_LIFETIME_SECS: u64 = 24 * 60 * 60;
 
+/// How often a relay re-signs and re-sends its descriptor.
+///
+/// A descriptor used to go out only when a link came up, so a relay whose
+/// links stayed up for a day expired at every authority and dropped out of
+/// the next vote while still running. Half the lifetime leaves room for one
+/// missed round (Tor republishes every 18 hours against a 48-hour lifetime).
+pub const REPUBLISH_SECS: u64 = DESC_LIFETIME_SECS / 2;
+
 /// Reject descriptors claiming to be from the future by more than this.
 ///
 /// Clocks disagree; a few minutes of skew is ordinary. A descriptor dated
