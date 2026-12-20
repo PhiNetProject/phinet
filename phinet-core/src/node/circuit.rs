@@ -206,7 +206,13 @@ impl PhiNode {
                             match rc.command {
                                 // HS side: intro relay confirmed our ESTABLISH_INTRO
                                 RelayCommand::IntroEstablished => {
+                                    drop(mgr);
                                     debug!("intro point confirmed on circ {:?}", cell.circ_id);
+                                    if let Some(tx) = self.intro_waiters.write().await
+                                        .remove(&cell.circ_id)
+                                    {
+                                        let _ = tx.send(());
+                                    }
                                 }
                                 // Client side: RP confirmed our ESTABLISH_RENDEZVOUS
                                 RelayCommand::RendezvousEstablished => {
@@ -1255,9 +1261,22 @@ impl PhiNode {
             Err(e) => { debug!("introduce2 decode: {}", e); return; }
         };
 
-        // HS static keys = the node's connection-level identity keys.
-        let hs_b_sec = self.keypair.secret.clone();
-        let hs_b_pub = self.keypair.public_bytes();
+        // The client encrypted to the key the descriptor advertised as
+        // `intro_pub`, which is also the auth key it named. For a service
+        // introduced at a relay that is the service's own introduction key.
+        // Descriptors published before intro relays existed advertised this
+        // node's static key instead; answer those too so clients holding one
+        // aren't cut off mid-epoch.
+        let (hs_b_sec, hs_b_pub) = match self.hs_intro_keys(&intro.auth_key_pub).await {
+            Some(k) => k,
+            None if intro.auth_key_pub == self.keypair.public_bytes() =>
+                (self.keypair.secret.clone(), self.keypair.public_bytes()),
+            None => {
+                debug!("introduce2: no service here owns intro key {}",
+                       hex::encode(&intro.auth_key_pub[..6]));
+                return;
+            }
+        };
 
         let plain = match intro.open_at_hs(&hs_b_sec, &hs_b_pub) {
             Ok(p) => p,

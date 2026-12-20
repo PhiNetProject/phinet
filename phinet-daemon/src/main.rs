@@ -932,56 +932,17 @@ async fn dispatch(req: &Req, node: &Arc<PhiNode>) -> Resp {
             let name = req.name.as_deref().unwrap_or("").to_string();
             let hs   = node.register_hs(&name).await;
 
-            // Check the per-service authorized client list. If empty,
-            // publish a public descriptor (anyone can resolve). If
-            // populated, encrypt the intro point to those clients.
-            let host = detect_ip();
-            // The intro point IS this node — clients extend their intro
-            // circuit to us and we answer INTRODUCE2 on our normal listener.
-            // Advertising port+1 pointed the terminal EXTEND at a port
-            // nothing binds, so the hop timed out unless the chosen middle
-            // relay happened to already hold a connection to us.
-            let port = node.port;
-
-            let clients_hex = node.store.list_authorized_clients(&hs.hs_id).await;
-            let desc = if clients_hex.is_empty() {
-                let mut d = hs.descriptor(Some(&host), Some(port));
-                // The client encrypts INTRODUCE1 to the key advertised
-                // as `intro_pub`, and the HS decrypts INTRODUCE2 with its
-                // *node* static key (see handle_introduce2). So the
-                // descriptor must advertise the node static key here, not
-                // the HS's dedicated intro_secret pubkey — otherwise the
-                // handshake's ntor would never agree. We also advertise
-                // the HS node id so the client can build the terminal
-                // intro hop toward this node.
-                d.intro_pub = hex::encode(node.static_pub());
-                d.intro_node_id = hex::encode(node.node_id());
-                d
-            } else {
-                // Parse hex pubkeys to [u8; 32]
-                let mut client_pubs: Vec<[u8; 32]> = Vec::new();
-                for h in &clients_hex {
-                    match hex::decode(h).ok().and_then(|v| v.try_into().ok()) {
-                        Some(b) => client_pubs.push(b),
-                        None => {
-                            return Resp::err(&format!(
-                                "hs_register: malformed client pubkey in store: {}", h));
-                        }
-                    }
-                }
-                match hs.descriptor_with_client_auth(
-                    Some(&host), Some(port), &client_pubs,
-                ) {
-                    Ok(d) => {
-                        info!("hs_register: publishing {} with client-auth ({} clients)",
-                            &hs.hs_id[..16], client_pubs.len());
-                        d
-                    }
-                    Err(e) => return Resp::err(&format!(
-                        "hs_register: descriptor_with_client_auth: {}", e)),
-                }
+            // Publishing stands up an intro point at a relay and names that
+            // relay in the descriptor. This node's address never appears in
+            // it. Authorized clients, if any, are read from the store.
+            let consensus = match crate::streams::client_consensus(&node).await {
+                Ok(c) => c,
+                Err(e) => return Resp::err(&format!("hs_register: {e}")),
             };
-            node.broadcast_hs(desc, &hs.identity).await;
+            let clients_hex = node.store.list_authorized_clients(&hs.hs_id).await;
+            if let Err(e) = node.publish_hs(&hs, Some(&consensus)).await {
+                return Resp::err(&format!("hs_register: publish: {e}"));
+            }
             Resp::ok(serde_json::json!({
                 "hs_id":     hs.hs_id,
                 "name":      hs.name,
@@ -2144,28 +2105,14 @@ async fn main() -> Result<()> {
                           &hs.hs_id[..12.min(hs.hs_id.len())]);
                     continue;
                 }
-                let host = detect_ip();
-                let port = hs_node.port;   // intro point is this node's listener
-                let clients_hex = hs_node.store.list_authorized_clients(&hs.hs_id).await;
-                let desc = if clients_hex.is_empty() {
-                    let mut d = hs.descriptor(Some(&host), Some(port));
-                    d.intro_pub     = hex::encode(hs_node.static_pub());
-                    d.intro_node_id = hex::encode(hs_node.node_id());
-                    d
-                } else {
-                    let mut pubs: Vec<[u8; 32]> = Vec::new();
-                    for h in &clients_hex {
-                        if let Some(b) = hex::decode(h).ok().and_then(|v| v.try_into().ok()) {
-                            pubs.push(b);
-                        }
-                    }
-                    match hs.descriptor_with_client_auth(Some(&host), Some(port), &pubs) {
-                        Ok(d)  => d,
-                        Err(e) => { warn!("startup: {} client-auth descriptor: {}",
-                                          &hs.hs_id[..12], e); continue; }
-                    }
+                let consensus = match crate::streams::client_consensus(&hs_node).await {
+                    Ok(c) => c,
+                    Err(e) => { warn!("startup: {}: {}", &hs.hs_id[..12], e); continue; }
                 };
-                hs_node.broadcast_hs(desc, &hs.identity).await;
+                if let Err(e) = hs_node.publish_hs(&hs, Some(&consensus)).await {
+                    warn!("startup: publish {}: {}", &hs.hs_id[..12], e);
+                    continue;
+                }
                 info!("startup: republished {}.phinet", &hs.hs_id[..12.min(hs.hs_id.len())]);
             }
         });
@@ -2280,11 +2227,4 @@ fn print_banner(node: &Arc<PhiNode>, ctl_port: u16) {
         ctl_port,
         sites_dir().display(),
     );
-}
-
-fn detect_ip() -> String {
-    std::net::UdpSocket::bind("0.0.0.0:0").ok()
-        .and_then(|s| { s.connect("8.8.8.8:80").ok()?; s.local_addr().ok() })
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string())
 }

@@ -440,6 +440,14 @@ pub struct PhiNode {
         tokio::sync::oneshot::Sender<Result<()>>,
     >>,
 
+    /// Service-side waiters for INTRO_ESTABLISHED, keyed by the intro
+    /// circuit. Publishing waits on this so a descriptor never names an
+    /// intro relay that hasn't agreed to forward for us.
+    intro_waiters: ARwLock<HashMap<
+        crate::circuit::CircuitId,
+        tokio::sync::oneshot::Sender<()>,
+    >>,
+
     /// Client-side waiters for active HS descriptor lookups, keyed by the
     /// lookup req_id. `lookup_hs_descriptor` registers one, broadcasts an
     /// HsLookup to peers, and awaits the first HsFound that carries a
@@ -662,6 +670,7 @@ impl PhiNode {
             circuits:      ARwLock::new(crate::circuit_mgr::CircuitManager::new()),
             hs_pending_rendezvous: ARwLock::new(std::collections::VecDeque::new()),
             rendezvous_waiters:    ARwLock::new(HashMap::new()),
+            intro_waiters:         ARwLock::new(HashMap::new()),
             hs_lookup_waiters:     ARwLock::new(HashMap::new()),
             hs_response_collectors: ARwLock::new(HashMap::new()),
             hs_streams:            ARwLock::new(HashMap::new()),
@@ -1078,6 +1087,31 @@ mod rotation_tests {
         assert_eq!(resolved.intro_port, Some(8800));
         let expected: [u8; 32] = *hs.intro_pub.as_bytes();
         assert_eq!(resolved.intro_pub, expected);
+    }
+
+    /// An intro point at a relay survives client-auth encryption: an
+    /// authorized client recovers the relay's node id, and nothing about
+    /// the intro point is left in the clear.
+    #[test]
+    fn authed_descriptor_for_intro_relay_hides_and_carries_relay() {
+        let cert = PhiCert::generate(CertBits::B256).unwrap();
+        let hs = HiddenService::new(&cert, "svc-priv-relay");
+        let alice_sec = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let alice_pub = *XPub::from(&alice_sec).as_bytes();
+        let ip = crate::hidden_service::IntroPoint {
+            cid: crate::circuit::CircuitId(7), node_id: [0x5a; 32],
+            host: "relay.example".into(), port: 9001,
+        };
+        let unsigned = hs.descriptor_for_intro(&ip, &[alice_pub]).expect("build");
+        assert!(unsigned.intro_pub.is_empty() && unsigned.intro_node_id.is_empty()
+                && unsigned.intro_host.is_none() && unsigned.intro_port.is_none());
+        let signed = sign_descriptor(&hs.identity, unsigned, current_epoch());
+        let r = PhiNode::resolve_hs_descriptor(&signed, &[alice_sec])
+            .expect("resolve").expect("alice is authorized");
+        assert_eq!(r.intro_node_id, [0x5a; 32]);
+        assert_eq!(r.intro_host.as_deref(), Some("relay.example"));
+        assert_eq!(r.intro_port, Some(9001));
+        assert_eq!(r.intro_pub, *hs.intro_pub.as_bytes());
     }
 
     #[test]
@@ -1664,6 +1698,62 @@ mod handshake_tests {
         assert_eq!(resp.status, 200, "expected 200 OK from HS");
         assert_eq!(resp.body, b"hello from phinet HS",
             "client must recover the exact bytes the HS served");
+    }
+
+    /// A published descriptor must name an ordinary relay as the intro
+    /// point, never the service's own node, address or static key — those
+    /// are what a client (or any HSDir) would otherwise learn about where
+    /// the service runs. And a client holding only that descriptor must
+    /// still reach the service: INTRODUCE1 goes to the relay, which forwards
+    /// it down the service's own circuit as INTRODUCE2.
+    #[tokio::test]
+    async fn published_descriptor_names_a_relay_not_the_service() {
+        let client = node(7600);
+        let hs     = node(7601);
+        let relays: Vec<Arc<PhiNode>> = (0..6).map(|i| node(7610 + i)).collect();
+
+        let mut all = vec![Arc::clone(&client), Arc::clone(&hs)];
+        all.extend(relays.iter().cloned());
+        full_mesh(&all).await;
+        {
+            let n = Arc::clone(&hs);
+            tokio::spawn(async move { n.hs_rendezvous_drain_loop().await });
+        }
+
+        let svc = hs.register_hs("introsite").await;
+        let hs_id = svc.hs_id.clone();
+        hs.store.create_service(&hs_id, "introsite", "00").await.unwrap();
+        hs.store.put_file(&hs_id, "/index.html", b"via an intro relay").await.unwrap();
+
+        let consensus = consensus_of(&relays);
+        let desc = hs.publish_hs(&svc, Some(&consensus)).await
+            .expect("publishing should stand up an intro point");
+
+        let hs_node_hex = hex::encode(hs.node_id());
+        assert_ne!(desc.intro_node_id, hs_node_hex,
+            "descriptor must not name the service's own node as intro point");
+        assert!(consensus.peers.iter().any(|p| p.node_id_hex == desc.intro_node_id),
+            "intro point must be a relay listed in the consensus");
+        assert_ne!(desc.intro_pub, hex::encode(hs.static_pub()),
+            "descriptor must not carry the service node's static key");
+        assert_ne!(desc.intro_port, Some(hs.port),
+            "descriptor must not carry the service node's listening port");
+
+        // Republishing keeps the same relay while its circuit is alive, and
+        // still never names the service.
+        hs.republish_all_hs_once().await;
+        let stored = hs.dht.get_hs(&hs_id).expect("republish stores the descriptor");
+        assert_eq!(stored.intro_node_id, desc.intro_node_id);
+
+        let signed = crate::hs_identity::sign_descriptor(
+            &svc.identity, desc, crate::hs_identity::current_epoch());
+        client.dht.put_hs(&signed);
+        let resp = Arc::clone(&client)
+            .hs_fetch(&signed, &[], &consensus, "/")
+            .await
+            .expect("hs_fetch through the intro relay should complete");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"via an intro relay");
     }
 
     /// A response larger than a single relay cell (RELAY_DATA_MAX = 496

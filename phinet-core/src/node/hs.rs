@@ -380,11 +380,30 @@ impl PhiNode {
             .unwrap_or_else(|| intro_specs.last().map(|l| l.host.clone()).unwrap_or_default());
         let intro_port = resolved.intro_port
             .unwrap_or_else(|| intro_specs.last().map(|l| l.port).unwrap_or(0));
+        // The terminal hop's ntor key is the relay's own, from the signed
+        // consensus. `intro_pub` is the service's introduction key, which a
+        // relay doesn't hold. Only a legacy descriptor, whose intro point was
+        // the service's own node and isn't listed, falls back to it.
+        let listed = consensus.peers.iter()
+            .find(|p| p.node_id_hex == hs_hex)
+            .and_then(|p| {
+                let k: [u8; 32] = hex::decode(&p.static_pub_hex).ok()?.try_into().ok()?;
+                Some((k, p.host.clone(), p.port))
+            });
         if let Some(last) = intro_specs.last_mut() {
-            last.node_id    = resolved.intro_node_id;
-            last.static_pub = resolved.intro_pub;
-            last.host       = intro_host;
-            last.port       = intro_port;
+            last.node_id = resolved.intro_node_id;
+            match listed {
+                Some((key, host, port)) => {
+                    last.static_pub = key;
+                    last.host       = host;
+                    last.port       = port;
+                }
+                None => {
+                    last.static_pub = resolved.intro_pub;
+                    last.host       = intro_host;
+                    last.port       = intro_port;
+                }
+            }
         }
         let intro_cid = match Arc::clone(&self).build_hs_circuit(intro_specs).await {
             Ok(c) => c,
@@ -634,72 +653,156 @@ impl PhiNode {
     }
 
     /// Iterate every registered HS and re-sign + re-broadcast its
-    /// descriptor (using the last-published endpoint). Public so
-    /// tests can invoke a single republish pass directly instead of
-    /// waiting 12 hours for the loop to fire.
+    /// descriptor. Public so tests can invoke a single republish pass
+    /// directly instead of waiting 12 hours for the loop to fire.
     ///
-    /// Skips services that have never been published (no endpoint
-    /// stashed), since without an intro endpoint we'd publish a
-    /// useless descriptor pointing nowhere.
-    pub async fn republish_all_hs_once(&self) {
-        let hs_ids = self.hs_mgr.list().await;
-        for hs_id in hs_ids {
+    /// Skips services that have never been published (no intro point
+    /// yet): publishing is what first stands one up, and that happens on
+    /// registration. A service whose intro circuit has died gets a new one
+    /// here, which needs the cached consensus.
+    pub async fn republish_all_hs_once(self: &Arc<Self>) {
+        let consensus = self.cached_consensus.read().await.clone();
+        for hs_id in self.hs_mgr.list().await {
             let Some(hs) = self.hs_mgr.get(&hs_id).await else { continue };
-            let endpoint = hs.published_endpoint.read().await.clone();
-            let Some((host, port)) = endpoint else {
+            if hs.intro_point.read().await.is_none() {
                 debug!("hs republish: skip {} (never published)", hs_id);
                 continue;
-            };
-            let host_opt = if host.is_empty() { None } else { Some(host.as_str()) };
-            let port_opt = if port == 0       { None } else { Some(port)   };
-
-            // Honor the per-service authorized client list. If
-            // populated, build a client-auth descriptor; if empty,
-            // build a public one. Mirrors the daemon's hs_register
-            // logic so ongoing republishes don't accidentally
-            // downgrade an authed service to public.
-            let clients_hex = self.store.list_authorized_clients(&hs_id).await;
-            let descriptor = if clients_hex.is_empty() {
-                hs.descriptor(host_opt, port_opt)
-            } else {
-                let mut client_pubs: Vec<[u8; 32]> = Vec::new();
-                let mut bad = false;
-                for h in &clients_hex {
-                    match hex::decode(h).ok().and_then(|v| v.try_into().ok()) {
-                        Some(b) => client_pubs.push(b),
-                        None => {
-                            warn!("hs republish: malformed client pubkey {} for {}, \
-                                   skipping republish for safety", h, hs_id);
-                            bad = true;
-                            break;
-                        }
-                    }
-                }
-                if bad { continue; }
-                match hs.descriptor_with_client_auth(host_opt, port_opt, &client_pubs) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        warn!("hs republish: descriptor_with_client_auth({}): {}",
-                              hs_id, e);
-                        continue;
-                    }
-                }
-            };
-
-            // The intro point is this node, and clients need both halves of
-            // that to target it. `descriptor()` doesn't fill them in — only
-            // the register path did — so every republish used to overwrite a
-            // working descriptor with one that clients reject ("descriptor
-            // lacks intro_node_id"), taking the site offline until someone
-            // re-registered it by hand.
-            let mut descriptor = descriptor;
-            descriptor.intro_pub     = hex::encode(self.static_pub());
-            descriptor.intro_node_id = hex::encode(self.node_id());
-
-            debug!("hs republish: re-signing descriptor for {} (epoch {}, clients={})",
-                   hs_id, crate::hs_identity::current_epoch(), clients_hex.len());
-            self.broadcast_hs(descriptor, &hs.identity).await;
+            }
+            if let Err(e) = self.publish_hs(&hs, consensus.as_ref()).await {
+                warn!("hs republish {}: {}", &hs_id[..12.min(hs_id.len())], e);
+            }
         }
+    }
+
+    /// The introduction key pair of the local service whose `intro_pub` is
+    /// `auth_key_pub`, if there is one.
+    pub(super) async fn hs_intro_keys(
+        &self,
+        auth_key_pub: &[u8; 32],
+    ) -> Option<(x25519_dalek::StaticSecret, [u8; 32])> {
+        for id in self.hs_mgr.list().await {
+            if let Some(hs) = self.hs_mgr.get(&id).await {
+                if hs.intro_pub.as_bytes() == auth_key_pub {
+                    return Some((hs.intro_secret().clone(), *hs.intro_pub.as_bytes()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Stand up an introduction point for `hs` at a relay.
+    ///
+    /// Builds a service-side circuit (guard, layer-2 vanguard, intro relay)
+    /// to a relay drawn from the consensus, never this node, sends
+    /// ESTABLISH_INTRO naming the service's introduction key, and waits for
+    /// the relay to confirm. Clients then reach the service only through
+    /// that relay, which forwards INTRODUCE1 down this circuit without
+    /// learning where it ends (rend-spec-v3 §3.1).
+    pub async fn establish_intro_point(
+        self: &Arc<Self>,
+        hs: &crate::hidden_service::HiddenService,
+        consensus: &crate::directory::ConsensusDocument,
+    ) -> Result<crate::hidden_service::IntroPoint> {
+        use crate::path_select::select_path;
+        const ATTEMPTS: usize = 3;
+        const CONFIRM_TIMEOUT: Duration = Duration::from_secs(15);
+
+        let self_hex = hex::encode(self.node_id());
+        let auth_key = *hs.intro_pub.as_bytes();
+        let mut last_err = String::from("no attempt made");
+        for attempt in 1..=ATTEMPTS {
+            // Excluding this node from every position keeps the service off
+            // its own intro path, so the intro relay is never the service.
+            let path = {
+                let mut rng = OsRng;
+                match select_path(&mut rng, consensus, &[self_hex.clone()], None) {
+                    Ok(p) => p,
+                    Err(crate::path_select::PathError::InsufficientRelays(s)) =>
+                        return Err(Error::Handshake(format!(
+                            "intro point: not enough relays: {s}"))),
+                }
+            };
+            let specs = path.to_link_specs()
+                .map_err(|e| Error::Handshake(format!("intro point: link specs: {e:?}")))?;
+            let relay = specs.last().cloned()
+                .ok_or_else(|| Error::Handshake("intro point: empty path".into()))?;
+
+            let cid = match Arc::clone(self).build_hs_circuit(specs).await {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = format!("build circuit: {e}");
+                    debug!("intro point attempt {attempt}/{ATTEMPTS}: {last_err}");
+                    continue;
+                }
+            };
+            // Register before sending so a fast confirmation can't be missed.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            self.intro_waiters.write().await.insert(cid, tx);
+            let confirmed = match self.establish_intro_on(cid, auth_key).await {
+                Ok(()) => matches!(time::timeout(CONFIRM_TIMEOUT, rx).await, Ok(Ok(()))),
+                Err(e) => { last_err = format!("establish_intro: {e}"); false }
+            };
+            self.intro_waiters.write().await.remove(&cid);
+            if confirmed {
+                info!("HS {}: intro point at relay {}",
+                      &hs.hs_id[..12.min(hs.hs_id.len())],
+                      &hex::encode(relay.node_id)[..12]);
+                return Ok(crate::hidden_service::IntroPoint {
+                    cid, node_id: relay.node_id, host: relay.host, port: relay.port,
+                });
+            }
+            if last_err == "no attempt made" { last_err = "relay did not confirm".into(); }
+            debug!("intro point attempt {attempt}/{ATTEMPTS}: {last_err}");
+            let _ = self.destroy_circuit(cid).await;
+        }
+        Err(Error::Handshake(format!("intro point: {last_err}")))
+    }
+
+    /// Sign and publish `hs`'s descriptor, standing up an intro point first
+    /// if it has none or its circuit has died.
+    ///
+    /// `consensus` is only needed to build a new intro circuit; a service
+    /// whose intro point is alive republishes without one. Returns the
+    /// descriptor as published (before signing).
+    pub async fn publish_hs(
+        self: &Arc<Self>,
+        hs: &Arc<crate::hidden_service::HiddenService>,
+        consensus: Option<&crate::directory::ConsensusDocument>,
+    ) -> Result<crate::wire::HsDescriptor> {
+        let current = hs.intro_point.read().await.clone();
+        let alive = match &current {
+            Some(ip) => self.circuits.read().await.origins.contains_key(&ip.cid),
+            None => false,
+        };
+        let ip = match current {
+            Some(ip) if alive => {
+                // Every hop evicts circuits idle for CIRCUIT_IDLE_TIMEOUT, and
+                // an intro circuit is silent between introductions. Republish
+                // runs well inside that window, so a DROP here keeps the intro
+                // relay from forgetting us.
+                let _ = self.send_origin_relay(
+                    ip.cid, crate::circuit::RelayCommand::Drop, Vec::new()).await;
+                ip
+            }
+            _ => {
+                let consensus = consensus.ok_or_else(|| Error::Handshake(
+                    "publish: no consensus to choose an intro relay from".into()))?;
+                let ip = self.establish_intro_point(hs, consensus).await?;
+                *hs.intro_point.write().await = Some(ip.clone());
+                ip
+            }
+        };
+
+        let mut client_pubs: Vec<[u8; 32]> = Vec::new();
+        for h in self.store.list_authorized_clients(&hs.hs_id).await {
+            let k = hex::decode(&h).ok().and_then(|v| v.try_into().ok())
+                .ok_or_else(|| Error::Crypto(format!(
+                    "publish: malformed client pubkey in store: {h}")))?;
+            client_pubs.push(k);
+        }
+        let desc = hs.descriptor_for_intro(&ip, &client_pubs)?;
+        self.broadcast_hs(desc.clone(), &hs.identity).await;
+        Ok(desc)
     }
 
     pub async fn bootstrap(self: Arc<Self>, peers: Vec<(String, u16)>) {

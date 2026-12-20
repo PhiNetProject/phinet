@@ -45,6 +45,23 @@ pub struct IntroRequest {
     pub queued_at: u64,
 }
 
+/// Where a service's introduction point lives: an ordinary relay, reached
+/// by an anonymous circuit the service built and keeps open.
+///
+/// The service never publishes its own address. Clients only learn this
+/// relay, ask it to pass an INTRODUCE1 along, and it forwards the cell
+/// down the service's circuit without knowing where that circuit ends
+/// (rend-spec-v3 §3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntroPoint {
+    /// The service's own circuit whose terminal hop is the intro relay.
+    pub cid:     crate::circuit::CircuitId,
+    /// The intro relay's node id, host and port, as listed in the consensus.
+    pub node_id: [u8; 32],
+    pub host:    String,
+    pub port:    u16,
+}
+
 pub struct HiddenService {
     pub hs_id:     String,
     pub name:      String,
@@ -66,6 +83,8 @@ pub struct HiddenService {
     /// current epoch. `None` until the service has been published at
     /// least once.
     pub published_endpoint: RwLock<Option<(String, u16)>>,
+    /// The live introduction point, once the service has stood one up.
+    pub intro_point: RwLock<Option<IntroPoint>>,
 }
 
 #[allow(dead_code)]
@@ -100,6 +119,7 @@ impl HiddenService {
             rendezvous:  RwLock::new(HashMap::new()),
             identity,
             published_endpoint: RwLock::new(None),
+            intro_point: RwLock::new(None),
         }
     }
 
@@ -125,6 +145,7 @@ impl HiddenService {
             rendezvous:  RwLock::new(HashMap::new()),
             identity,
             published_endpoint: RwLock::new(None),
+            intro_point: RwLock::new(None),
         }
     }
 
@@ -188,6 +209,41 @@ impl HiddenService {
             blinded_pub:  String::new(),
             client_auth:  Some(block),
         })
+    }
+
+    /// The secret half of `intro_pub`. INTRODUCE2 cells are encrypted to
+    /// `intro_pub`, and the rendezvous handshake is keyed by it, so the
+    /// service needs this to answer a client.
+    pub(crate) fn intro_secret(&self) -> &StaticSecret { &self.intro_secret }
+
+    /// The descriptor for a service introduced at `ip`.
+    ///
+    /// The intro fields name the relay, never this node: its node id, host
+    /// and port are public consensus data. `intro_pub` is the service's own
+    /// introduction key, which says nothing about where the service runs.
+    /// With `client_pubs` empty the intro fields are in the clear; otherwise
+    /// they are encrypted to those clients.
+    pub fn descriptor_for_intro(
+        &self,
+        ip: &IntroPoint,
+        client_pubs: &[[u8; 32]],
+    ) -> Result<HsDescriptor> {
+        if client_pubs.is_empty() {
+            let mut d = self.descriptor(Some(&ip.host), Some(ip.port));
+            d.intro_node_id = hex::encode(ip.node_id);
+            return Ok(d);
+        }
+        use crate::client_auth::{encrypt_intro_for_clients, IntroPointSecret};
+        let intro = IntroPointSecret {
+            intro_pub:     hex::encode(self.intro_pub.as_bytes()),
+            intro_host:    Some(ip.host.clone()),
+            intro_port:    Some(ip.port),
+            intro_node_id: hex::encode(ip.node_id),
+        };
+        let block = encrypt_intro_for_clients(&intro, client_pubs)?;
+        let mut d = self.descriptor_with_client_auth(None, None, client_pubs)?;
+        d.client_auth = Some(block);
+        Ok(d)
     }
 
     pub fn issue_puzzle(&self) -> IntroPuzzle {
