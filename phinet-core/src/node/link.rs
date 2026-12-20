@@ -638,6 +638,9 @@ impl PhiNode {
                 _ => peers.insert(info.node_id, Arc::clone(&peer)),
             }
         };
+        // Circuit senders queue on this link synchronously (CellSink).
+        self.circuits.write().await.links.insert(
+            info.node_id, Arc::clone(&peer.queues) as Arc<dyn crate::circuit_mgr::CellSink>);
         // Never leave an orphan pumping padding down a forgotten socket.
         if let Some(old) = displaced {
             info!("replaced link to {}… (stale, or lost the duplicate tie-break)", &hex::encode(info.node_id)[..12]);
@@ -802,6 +805,7 @@ impl PhiNode {
                     peers.remove(&peer_id);
                 }
             }
+            node.forget_link(&peer_id, &me_conn.queues).await;
             info!("Peer {}… disconnected", &hex::encode(peer_id)[..12]);
             // Tear down the REST of the link, not just the map entry.
             //

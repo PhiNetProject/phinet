@@ -126,6 +126,26 @@ impl Default for CellQueues {
     fn default() -> Self { Self::new() }
 }
 
+impl PhiNode {
+    /// Drop a link's queue from the circuit manager, unless a newer link to
+    /// the same peer has already replaced it.
+    pub(crate) async fn forget_link(&self, id: &[u8; 32], queues: &Arc<CellQueues>) {
+        let mut mgr = self.circuits.write().await;
+        let same = mgr.links.get(id)
+            .map(|l| Arc::as_ptr(l) as *const () == Arc::as_ptr(queues) as *const ())
+            .unwrap_or(false);
+        if same { mgr.links.remove(id); }
+    }
+}
+
+impl crate::circuit_mgr::CellSink for CellQueues {
+    fn push_cell(&self, circ_id: u32, cell: &[u8; crate::circuit::CELL_SIZE]) {
+        self.push(circ_id, Message::CircuitCell(crate::wire::CircuitCellMsg {
+            data: hex::encode(cell),
+        }));
+    }
+}
+
 impl CellQueues {
     pub fn new() -> Self {
         Self {
@@ -1236,6 +1256,32 @@ mod handshake_tests {
             if held > 0 { break; }
         }
         assert!(held >= 1, "exit should have injected the envelope into its mailbox");
+    }
+
+    /// Many tasks sending on one circuit at once: every cell still reaches
+    /// the exit in the order it was encrypted, so nothing is lost. Each hop's
+    /// cipher advances per cell, so one swapped pair would garble the rest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_senders_on_one_circuit_stay_in_order() {
+        let a = node(7995);
+        let b = node(7996);
+        *b.exit_policy.write().unwrap() = crate::exit_policy::ExitPolicy::permissive();
+        link(&a, &b).await;
+        const TASKS: usize = 16;
+        const EACH: usize = 20 * 496;
+        let (port, server) = sink_then_source(TASKS * EACH, 0).await;
+        let path = a.com_circuit_path(1).await;
+        let cid = Arc::clone(&a).build_circuit(path).await.unwrap();
+        let s = a.open_exit_stream(cid, &format!("127.0.0.3:{port}")).await.unwrap();
+        let (_r, w) = s.split();
+        let tasks: Vec<_> = (0..TASKS).map(|_| {
+            let w = w.clone();
+            tokio::spawn(async move { w.send(&vec![1u8; EACH]).await.unwrap() })
+        }).collect();
+        for t in tasks { t.await.unwrap(); }
+        let got = tokio::time::timeout(Duration::from_secs(30), server).await
+            .expect("the exit stopped receiving").unwrap();
+        assert_eq!(got, TASKS * EACH, "cells were lost on the way");
     }
 
     /// A TCP service at 127.0.0.3 (not the relays' own 127.0.0.1) that

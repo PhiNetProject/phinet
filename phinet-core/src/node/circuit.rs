@@ -147,8 +147,9 @@ impl PhiNode {
                 // Otherwise: maybe we're extending on behalf of a client.
                 match mgr.handle_created_from_next(from_peer, cell.circ_id, &reply) {
                     Ok((prev_peer, bytes)) => {
+                        let queued = mgr.send_cell(&prev_peer, &bytes);
                         drop(mgr);
-                        let _ = self.send_circuit_cell(&prev_peer, &bytes).await;
+                        if !queued { let _ = self.send_circuit_cell(&prev_peer, &bytes).await; }
                     }
                     Err(e) => debug!("handle_created_from_next: {}", e),
                 }
@@ -398,8 +399,9 @@ impl PhiNode {
                     if let Some((prev_peer, bytes)) = mgr.handle_backward_relay(
                         from_peer, cell.circ_id, cell.clone()
                     ) {
+                        let queued = mgr.send_cell(&prev_peer, &bytes);
                         drop(mgr);
-                        let _ = self.send_circuit_cell(&prev_peer, &bytes).await;
+                        if !queued { let _ = self.send_circuit_cell(&prev_peer, &bytes).await; }
                     }
                     return;
                 }
@@ -664,8 +666,9 @@ impl PhiNode {
                             }
                         }
                         RelayAction::Forward(next_peer, bytes) => {
+                            let queued = mgr.send_cell(&next_peer, &bytes);
                             drop(mgr);
-                            let _ = self.send_circuit_cell(&next_peer, &bytes).await;
+                            if !queued { let _ = self.send_circuit_cell(&next_peer, &bytes).await; }
                         }
                         RelayAction::Drop => {}
                     }
@@ -804,10 +807,10 @@ impl PhiNode {
         onion_encrypt_backward(&mut rc.hop, &mut payload);
         let prev_peer    = rc.prev_peer;
         let prev_cid     = rc.prev_circ_id;
+        let bytes = Cell { circ_id: prev_cid, command: CellCommand::Relay, payload }.to_bytes();
+        let queued = mgr.send_cell(&prev_peer, &bytes);
         drop(mgr);
-
-        let out_cell = Cell { circ_id: prev_cid, command: CellCommand::Relay, payload };
-        let _ = self.send_circuit_cell(&prev_peer, &out_cell.to_bytes()).await;
+        if !queued { let _ = self.send_circuit_cell(&prev_peer, &bytes).await; }
     }
 
     /// Internal: same as send_backward_relay but preserves a stream_id
@@ -841,10 +844,10 @@ impl PhiNode {
         onion_encrypt_backward(&mut rc.hop, &mut payload);
         let prev_peer = rc.prev_peer;
         let prev_cid  = rc.prev_circ_id;
+        let bytes = Cell { circ_id: prev_cid, command: CellCommand::Relay, payload }.to_bytes();
+        let queued = mgr.send_cell(&prev_peer, &bytes);
         drop(mgr);
-
-        let out = Cell { circ_id: prev_cid, command: CellCommand::Relay, payload };
-        let _ = self.send_circuit_cell(&prev_peer, &out.to_bytes()).await;
+        if !queued { let _ = self.send_circuit_cell(&prev_peer, &bytes).await; }
     }
 
     // ── Exit-side stream handlers ─────────────────────────────────────
@@ -1600,10 +1603,11 @@ impl PhiNode {
         for i in (0..=target_hop).rev() {
             crate::circuit::onion_encrypt_forward(&mut oc.hops[i], &mut payload);
         }
+        // Queue under the manager lock: see CellSink.
+        let bytes = Cell { circ_id: cid, command: CellCommand::Relay, payload }.to_bytes();
+        let queued = mgr.send_cell(&guard_peer, &bytes);
         drop(mgr);
-
-        let cell = Cell { circ_id: cid, command: CellCommand::Relay, payload };
-        self.send_circuit_cell(&guard_peer, &cell.to_bytes()).await?;
+        if !queued { self.send_circuit_cell(&guard_peer, &bytes).await?; }
 
         Ok((id, rx, ready))
     }
@@ -1711,10 +1715,11 @@ impl PhiNode {
         for i in (0..=target_hop).rev() {
             onion_encrypt_forward(&mut oc.hops[i], &mut payload);
         }
+        // Queue under the manager lock: see CellSink.
+        let bytes = Cell { circ_id: cid, command: CellCommand::Relay, payload }.to_bytes();
+        let queued = mgr.send_cell(&guard_peer, &bytes);
         drop(mgr);
-
-        let cell = Cell { circ_id: cid, command: CellCommand::Relay, payload };
-        self.send_circuit_cell(&guard_peer, &cell.to_bytes()).await
+        if queued { Ok(()) } else { self.send_circuit_cell(&guard_peer, &bytes).await }
     }
 
     /// Send an application-level relay cell along an origin circuit.
@@ -1741,10 +1746,11 @@ impl PhiNode {
             let oc = mgr.origins.get_mut(&cid).unwrap();
             oc.encrypt_outbound(hops_len - 1, relay)?
         };
+        // Queue under the manager lock: see CellSink.
+        let bytes = Cell { circ_id: cid, command: CellCommand::Relay, payload }.to_bytes();
+        let queued = mgr.send_cell(&guard_peer, &bytes);
         drop(mgr);
-
-        let cell = Cell { circ_id: cid, command: CellCommand::Relay, payload };
-        self.send_circuit_cell(&guard_peer, &cell.to_bytes()).await
+        if queued { Ok(()) } else { self.send_circuit_cell(&guard_peer, &bytes).await }
     }
 
     /// Client side: we received RENDEZVOUS2 on our RP circuit. Match

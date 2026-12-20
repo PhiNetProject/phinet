@@ -69,6 +69,7 @@ impl PhiNode {
                 }
             };
             if !removed { continue; }
+            self.forget_link(&id, &conn.queues).await;
             // Evicting the entry is not closing the link. Without this the
             // reader/writer/padding tasks keep the socket open and keep padding
             // a peer we have forgotten, so the remote never sees silence, never
@@ -339,7 +340,9 @@ impl PhiNode {
                         .collect()
                 };
                 for id in drop_ids {
-                    self.peers.write().await.remove(&id);
+                    if let Some(c) = self.peers.write().await.remove(&id) {
+                        self.forget_link(&id, &c.queues).await;
+                    }
                     self.routing.remove_peer(&id);
                     info!("client: released non-guard link {}… (settling onto guards)",
                           &hex::encode(id)[..12]);

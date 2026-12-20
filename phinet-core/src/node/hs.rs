@@ -77,10 +77,11 @@ impl PhiNode {
         };
         // Remember this circuit is now an intro for us
         mgr.register_intro_circuit(cid, auth_key_pub);
+        // Queue under the manager lock: see CellSink.
+        let bytes = Cell { circ_id: cid, command: CellCommand::Relay, payload }.to_bytes();
+        let queued = mgr.send_cell(&guard_peer, &bytes);
         drop(mgr);
-
-        let cell = Cell { circ_id: cid, command: CellCommand::Relay, payload };
-        self.send_circuit_cell(&guard_peer, &cell.to_bytes()).await
+        if queued { Ok(()) } else { self.send_circuit_cell(&guard_peer, &bytes).await }
     }
 
     /// Client: send ESTABLISH_RENDEZVOUS on an existing built circuit
@@ -119,10 +120,11 @@ impl PhiNode {
             oc.encrypt_outbound(hops_len - 1, relay)?
         };
         mgr.register_pending_rendezvous(cookie, cid, client_sk, client_x, hs_static_pub);
+        // Queue under the manager lock: see CellSink.
+        let bytes = Cell { circ_id: cid, command: CellCommand::Relay, payload }.to_bytes();
+        let queued = mgr.send_cell(&guard_peer, &bytes);
         drop(mgr);
-
-        let cell = Cell { circ_id: cid, command: CellCommand::Relay, payload };
-        self.send_circuit_cell(&guard_peer, &cell.to_bytes()).await?;
+        if !queued { self.send_circuit_cell(&guard_peer, &bytes).await?; }
         Ok(cookie)
     }
 
@@ -178,10 +180,11 @@ impl PhiNode {
             let oc = mgr.origins.get_mut(&intro_cid).unwrap();
             oc.encrypt_outbound(hops_len - 1, relay)?
         };
+        // Queue under the manager lock: see CellSink.
+        let bytes = Cell { circ_id: intro_cid, command: CellCommand::Relay, payload }.to_bytes();
+        let queued = mgr.send_cell(&guard_peer, &bytes);
         drop(mgr);
-
-        let cell = Cell { circ_id: intro_cid, command: CellCommand::Relay, payload };
-        self.send_circuit_cell(&guard_peer, &cell.to_bytes()).await
+        if queued { Ok(()) } else { self.send_circuit_cell(&guard_peer, &bytes).await }
     }
 
     /// Client: drive a full rendezvous to a hidden service and return

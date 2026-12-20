@@ -410,6 +410,17 @@ impl RelayCircuit {
 
 // ── Manager ───────────────────────────────────────────────────────────
 
+/// Where cells for one link are queued. Pushing is synchronous so it can
+/// happen while the circuit manager is still locked: a cell's place in the
+/// link queue must match the order it was encrypted in, because each hop's
+/// cipher and digest advance per cell and the far end decrypts in arrival
+/// order. Encrypting under the lock and queueing after releasing it let two
+/// tasks sending on one circuit (a stream's DATA and its SENDME, say) swap
+/// places, and from then on every cell on the circuit decrypted to garbage.
+pub trait CellSink: Send + Sync {
+    fn push_cell(&self, circ_id: u32, cell: &[u8; crate::circuit::CELL_SIZE]);
+}
+
 #[derive(Default)]
 pub struct CircuitManager {
     pub origins: HashMap<CircuitId, OriginCircuit>,
@@ -417,6 +428,8 @@ pub struct CircuitManager {
     /// Inverse: given next-peer side of a relay circuit, find the pair.
     /// Used when a CREATED or backward RELAY cell arrives from the far side.
     pub relay_by_next: HashMap<(PeerId, CircuitId), (PeerId, CircuitId)>,
+    /// Each live link's cell queue, by peer id (see `CellSink`).
+    pub links: HashMap<PeerId, std::sync::Arc<dyn CellSink>>,
     /// Monotonic allocator for circuit IDs we originate.
 
     // ── Rendezvous state ──────────────────────────────────────────────
@@ -464,11 +477,23 @@ pub struct CircuitManager {
 }
 
 impl CircuitManager {
+    /// Queue a cell on `peer`'s link now, while the caller still holds the
+    /// manager, so it can't be overtaken by a cell encrypted after it.
+    /// Returns false if the link isn't known (the caller falls back to the
+    /// unordered path, which is what a missing link gets anyway).
+    pub fn send_cell(&self, peer: &PeerId, cell: &[u8; crate::circuit::CELL_SIZE]) -> bool {
+        match self.links.get(peer) {
+            Some(l) => { l.push_cell(u32::from_le_bytes(cell[0..4].try_into().unwrap()), cell); true }
+            None => false,
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             origins:        HashMap::new(),
             relays:         HashMap::new(),
             relay_by_next:  HashMap::new(),
+            links:          HashMap::new(),
             intro_circuits:      HashMap::new(),
             intro_registered:    HashMap::new(),
             rendezvous_cookies:  HashMap::new(),
