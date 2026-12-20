@@ -977,17 +977,10 @@ impl PhiNode {
                 }
             };
 
-            // Verify the vanguard is reachable as a peer. If not,
-            // mark it unreachable and fall back.
-            let connected = self.peers.read().await.contains_key(&vg_node_id);
-            if !connected {
-                tracing::debug!("vanguard {} not connected, marking unreachable",
-                    &vg.node_id_hex[..8]);
-                self.vanguards.mark_unreachable(&vg.node_id_hex);
-                self.populate_vanguard(&path[1]);
-                return Arc::clone(&self).build_circuit(path).await;
-            }
-
+            // No direct link to the vanguard is needed, or wanted: hop 2 is
+            // reached by EXTEND through the guard, and only the guard should
+            // ever see this node's address. Whether the vanguard is up is
+            // learned from the build itself (marked unreachable on failure).
             tracing::debug!("HS circuit using vanguard {} for hop 2",
                 &vg.node_id_hex[..8]);
             path[1] = crate::circuit::LinkSpec {

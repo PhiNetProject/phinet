@@ -1916,6 +1916,40 @@ mod handshake_tests {
             "an isolated testnet runs on private addresses");
     }
 
+    /// A layer-2 vanguard is reached through the guard. The client has no
+    /// direct link to it and mustn't need one; the old check treated "not
+    /// linked" as "unreachable", so vanguards were almost never used.
+    #[tokio::test]
+    async fn vanguard_is_used_without_a_direct_link() {
+        let client = node(7670);
+        let relays: Vec<Arc<PhiNode>> = (0..5).map(|i| node(7671 + i)).collect();
+        full_mesh(&relays).await;
+        link(&client, &relays[0]).await;   // the client's only link: its guard
+        let consensus = consensus_of(&relays);
+        let specs = |i: usize| {
+            let p = &consensus.peers[i];
+            crate::circuit::LinkSpec {
+                host: p.host.clone(), port: p.port,
+                node_id: hex::decode(&p.node_id_hex).unwrap().try_into().unwrap(),
+                static_pub: hex::decode(&p.static_pub_hex).unwrap().try_into().unwrap(),
+            }
+        };
+        let id_of = |n: &Arc<PhiNode>| hex::encode(n.node_id());
+        let idx = |n: &Arc<PhiNode>| consensus.peers.iter()
+            .position(|p| p.node_id_hex == id_of(n)).unwrap();
+        let (g, m, t, v) = (idx(&relays[0]), idx(&relays[1]), idx(&relays[2]), idx(&relays[3]));
+        client.populate_vanguard(&specs(v));
+
+        Arc::clone(&client).build_hs_circuit(vec![specs(g), specs(m), specs(t)]).await
+            .expect("circuit through the vanguard");
+        let vg = client.vanguards.list().into_iter()
+            .find(|e| e.node_id_hex == id_of(&relays[3])).expect("vanguard kept");
+        assert_eq!(vg.unreachable_since, 0, "vanguard wrongly marked unreachable");
+        assert!(vg.last_used > 0, "vanguard should have carried hop 2");
+        assert!(!client.peers.read().await.contains_key(&relays[3].node_id()),
+            "the client must not link to its vanguard directly");
+    }
+
     /// A response larger than a single relay cell (RELAY_DATA_MAX = 496
     /// bytes) must be chunked by the HS and reassembled by the client.
     /// We serve a body well over that limit and check every byte comes
