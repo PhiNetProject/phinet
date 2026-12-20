@@ -39,31 +39,6 @@ use x25519_dalek::PublicKey;
 
 
 impl PhiNode {
-    // ── Onion ─────────────────────────────────────────────────────────
-
-    pub(super) async fn handle_onion(&self, msg: Onion) {
-        match onion::peel(&msg.cell, &self.keypair.secret, &self.host, self.port) {
-            Ok((Some(nh), Some(np), inner)) => {
-                let cell = Message::Onion(Onion { cell: hex::encode(&inner) });
-                for p in self.peer_conns().await {
-                    if p.info.host == nh && p.info.port == np {
-                        let _ = p.send_msg(&cell).await;
-                        return;
-                    }
-                }
-            }
-            Ok((None, _, payload)) => {
-                if let Ok(inner) = serde_json::from_slice::<Message>(&payload) {
-                    if let Message::BoardPost(p) = inner {
-                        self.board.post(&p.channel, &p.text, None);
-                    }
-                }
-            }
-            Ok(_) => {} // partial Some/None — malformed cell, discard
-            Err(e) => debug!("onion peel: {}", e),
-        }
-    }
-
     // ── Circuit cell dispatch ─────────────────────────────────────────
 
     /// Send a 512-byte cell to a specific peer by its node_id. Used

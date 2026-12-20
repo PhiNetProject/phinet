@@ -824,7 +824,10 @@ impl PhiNode {
 
     pub(super) async fn dispatch(self: Arc<Self>, msg: Message, src: &Arc<PeerConn>) {
         match msg {
-            Message::Onion(o)       => self.handle_onion(o).await,
+            // The old stateless onion message (static-key layers, no
+            // circuit) is no longer handled: it let anyone make us peel
+            // and forward to a host of their choice or post to the board.
+            Message::Onion(_)       => debug!("ignoring legacy onion message"),
             Message::CircuitCell(c)  => self.handle_circuit_cell(c, src).await,
             Message::DhtFind(f)     => self.handle_dht_find(f, src).await,
             Message::DhtFound(f)    => self.handle_dht_found(f).await,

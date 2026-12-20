@@ -1690,6 +1690,32 @@ mod handshake_tests {
                    "the client asked over its own links");
     }
 
+    /// The old stateless onion message is ignored: anyone could send one
+    /// to make a node peel it with its static key, forward to a host of
+    /// the sender's choice, or post to the board, all outside circuits.
+    #[tokio::test]
+    async fn legacy_onion_messages_are_ignored() {
+        let a = node(7920);
+        let b = node(7921);
+        link(&a, &b).await;
+        // The board persists on disk, so use a channel no earlier run used.
+        let channel = format!("legacy-{}", hex::encode(rand::random::<[u8; 8]>()));
+        let post = crate::wire::BoardPost {
+            msg_id: "m1".into(), channel: channel.clone(), text: "via onion".into(),
+            ts: 1, ephem_pub: String::new(), mac: String::new(), cluster: None,
+        };
+        let payload = serde_json::to_vec(&Message::BoardPost(post)).unwrap();
+        let hop = crate::onion::Hop {
+            host: b.host.clone(), port: b.port, static_pub: hex::encode(b.static_pub()),
+        };
+        let oc = crate::onion::build(&[hop], &payload).unwrap();
+        let conn = a.peers.read().await.get(&b.node_id()).cloned().unwrap();
+        conn.send_msg(&Message::Onion(crate::wire::Onion { cell: oc.cell })).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let got = b.board.get(&channel, 10);
+        assert!(got.is_empty(), "legacy onion path still delivers: {got:?}");
+    }
+
     /// The testnet consensus lists this node with its own link key, as a
     /// signed one would. A client whose relay is a service's intro point
     /// needs that entry to build the intro hop with the right ntor key.
