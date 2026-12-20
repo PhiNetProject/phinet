@@ -187,6 +187,10 @@ pub enum RelayCommand {
     HsDescStored          = 42,
     HsDescFetch           = 43,
     HsDescData            = 44,
+    // Name lookup at the exit (tor-spec §6.4). Tor numbers these 11/12;
+    // 11 is taken here by ComInject.
+    Resolve               = 45,
+    Resolved              = 46,
 }
 
 impl RelayCommand {
@@ -216,6 +220,8 @@ impl RelayCommand {
             42 => Self::HsDescStored,
             43 => Self::HsDescFetch,
             44 => Self::HsDescData,
+            45 => Self::Resolve,
+            46 => Self::Resolved,
             _  => return Err(Error::Crypto(format!("unknown relay cmd: {b}"))),
         })
     }

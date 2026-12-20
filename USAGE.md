@@ -419,6 +419,9 @@ circuit for up to 10 minutes; a different username (`curl --proxy-user`)
 gets a different circuit, so an exit can't tie the two together. Exits are
 picked from relays whose consensus exit policy accepts the port.
 
+Tor's SOCKS RESOLVE extension (command `0xF0`, as `tor-resolve` sends) looks a
+name up at an exit; the answer holds public addresses only.
+
 SOCKS reply codes: 0 connected, 2 refused (a malformed `.phinet` name, or no
 exit accepts that port), 4 hidden service not found or the exit couldn't
 reach the destination, 5 refused (no listener on that hidden-service port),

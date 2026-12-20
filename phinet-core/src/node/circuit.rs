@@ -216,6 +216,10 @@ impl PhiNode {
                                 // Stream-layer cells: route to the per-circuit
                                 // StreamMux. Each stream_id within a circuit
                                 // identifies one application-level connection.
+                                RelayCommand::Resolved => {
+                                    drop(mgr);
+                                    self.deliver_resolved(cell.circ_id, rc.stream_id, &rc.data);
+                                }
                                 RelayCommand::Connected => {
                                     let streams = mgr.origins.get(&cell.circ_id)
                                         .map(|c| Arc::clone(&c.streams));
@@ -594,6 +598,14 @@ impl PhiNode {
                                 // stream in the relay-circuit mux, and
                                 // kick off a forwarding task that pumps
                                 // bytes between TCP and circuit.
+                                RelayCommand::Resolve => {
+                                    drop(mgr);
+                                    self.handle_exit_resolve(
+                                        from_peer, cell.circ_id,
+                                        relay.stream_id, &relay.data,
+                                    ).await;
+                                }
+
                                 RelayCommand::Begin => {
                                     drop(mgr);
                                     Arc::clone(&self).handle_exit_begin(

@@ -192,3 +192,140 @@ impl PhiNode {
         Ok(cid)
     }
 }
+
+// ── RESOLVE (tor-spec §6.4) ───────────────────────────────────────────
+
+/// How long a client waits for RESOLVED.
+pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(20);
+
+const ANSWER_V4: u8 = 4;
+const ANSWER_V6: u8 = 6;
+const ANSWER_ERR_TRANSIENT: u8 = 0xF0;
+const ANSWER_ERR: u8 = 0xF1;
+
+pub(crate) type ResolveWaiters =
+    std::sync::Mutex<HashMap<(CircuitId, u16), tokio::sync::oneshot::Sender<Vec<u8>>>>;
+
+/// RESOLVED body: `type, len, value, ttl(4)` per answer.
+pub fn encode_resolved(addrs: &[std::net::IpAddr], err: Option<u8>) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(e) = err {
+        out.extend_from_slice(&[e, 0]);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        return out;
+    }
+    for a in addrs {
+        match a {
+            std::net::IpAddr::V4(v) => { out.extend_from_slice(&[ANSWER_V4, 4]); out.extend_from_slice(&v.octets()); }
+            std::net::IpAddr::V6(v) => { out.extend_from_slice(&[ANSWER_V6, 16]); out.extend_from_slice(&v.octets()); }
+        }
+        out.extend_from_slice(&60u32.to_be_bytes());
+    }
+    out
+}
+
+/// The addresses in a RESOLVED body; an error answer or garbage gives none.
+pub fn decode_resolved(mut b: &[u8]) -> Vec<std::net::IpAddr> {
+    let mut out = Vec::new();
+    while b.len() >= 2 {
+        let (t, l) = (b[0], b[1] as usize);
+        if b.len() < 2 + l + 4 { break; }
+        let v = &b[2..2 + l];
+        match (t, l) {
+            (ANSWER_V4, 4) => out.push(std::net::IpAddr::from(<[u8; 4]>::try_from(v).unwrap())),
+            (ANSWER_V6, 16) => out.push(std::net::IpAddr::from(<[u8; 16]>::try_from(v).unwrap())),
+            _ => {}
+        }
+        b = &b[2 + l + 4..];
+    }
+    out
+}
+
+impl PhiNode {
+    /// Exit side: look a name up for the client and answer with its public
+    /// addresses. Private and reserved addresses, and this relay's own, are
+    /// left out of the answer: an exit that answered with them would map its
+    /// own network for anyone who asked.
+    pub(super) async fn handle_exit_resolve(
+        &self,
+        from_peer: [u8; 32],
+        cid: CircuitId,
+        stream_id: u16,
+        data: &[u8],
+    ) {
+        let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+        let host = String::from_utf8_lossy(&data[..end]).to_string();
+        let own: Vec<std::net::IpAddr> = self.host.parse().into_iter().collect();
+        let body = if host.is_empty() || host.ends_with(".in-addr.arpa") || host.ends_with(".ip6.arpa") {
+            encode_resolved(&[], Some(ANSWER_ERR))
+        } else {
+            match tokio::time::timeout(Duration::from_secs(10),
+                tokio::net::lookup_host(format!("{host}:0"))).await
+            {
+                Ok(Ok(it)) => {
+                    let mut addrs: Vec<std::net::IpAddr> = it.map(|a| a.ip())
+                        .filter(|ip| !crate::exit_policy::is_private(ip) && !own.contains(ip))
+                        .collect();
+                    addrs.dedup();
+                    if addrs.is_empty() { encode_resolved(&[], Some(ANSWER_ERR)) }
+                    else { encode_resolved(&addrs, None) }
+                }
+                Ok(Err(_)) => encode_resolved(&[], Some(ANSWER_ERR)),
+                Err(_) => encode_resolved(&[], Some(ANSWER_ERR_TRANSIENT)),
+            }
+        };
+        self.send_exit_relay(from_peer, cid, RelayCommand::Resolved, stream_id, body).await;
+    }
+
+    pub(super) fn deliver_resolved(&self, cid: CircuitId, stream_id: u16, data: &[u8]) {
+        if let Some(tx) = self.resolve_waiters.lock().unwrap().remove(&(cid, stream_id)) {
+            let _ = tx.send(data.to_vec());
+        }
+    }
+
+    /// Look `host` up at an exit, on the circuit kept for `isolation`, so
+    /// the name never reaches this machine's own resolver.
+    pub async fn exit_resolve(self: &Arc<Self>, host: &str, isolation: &str) -> Result<Vec<std::net::IpAddr>> {
+        let cid = self.exit_circuit_for(isolation, 443).await?;
+        self.resolve_on(cid, host).await
+    }
+
+    /// Look `host` up at the last hop of circuit `cid`.
+    pub async fn resolve_on(self: &Arc<Self>, cid: CircuitId, host: &str) -> Result<Vec<std::net::IpAddr>> {
+        let id = {
+            let mgr = self.circuits.read().await;
+            mgr.origins.get(&cid).map(|c| c.streams.fresh_id())
+                .ok_or_else(|| Error::Handshake("resolve: circuit gone".into()))?
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.resolve_waiters.lock().unwrap().insert((cid, id), tx);
+        let mut q = host.as_bytes().to_vec();
+        q.push(0);
+        if let Err(e) = self.send_stream_relay(cid, id, RelayCommand::Resolve, q).await {
+            self.resolve_waiters.lock().unwrap().remove(&(cid, id));
+            return Err(e);
+        }
+        let body = tokio::time::timeout(RESOLVE_TIMEOUT, rx).await;
+        self.resolve_waiters.lock().unwrap().remove(&(cid, id));
+        match body {
+            Ok(Ok(b)) => {
+                let addrs = decode_resolved(&b);
+                if addrs.is_empty() { Err(Error::Handshake(format!("exit could not resolve {host}"))) }
+                else { Ok(addrs) }
+            }
+            _ => Err(Error::Handshake(format!("resolve of {host} timed out"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resolved_answers_round_trip() {
+        let a: Vec<std::net::IpAddr> = vec!["93.184.216.34".parse().unwrap(), "2606:2800:220:1::1".parse().unwrap()];
+        assert_eq!(decode_resolved(&encode_resolved(&a, None)), a);
+        assert!(decode_resolved(&encode_resolved(&[], Some(ANSWER_ERR))).is_empty());
+        assert!(decode_resolved(&[4, 4, 1, 2]).is_empty(), "truncated answer");
+    }
+}

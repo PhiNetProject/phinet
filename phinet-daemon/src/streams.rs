@@ -116,10 +116,14 @@ async fn reply(s: &mut TcpStream, code: u8) -> std::io::Result<()> {
 /// A SOCKS request: where to, and the isolation key from the client's
 /// username and password ("" when it sent none).
 struct SocksRequest {
+    cmd: u8,
     host: String,
     port: u16,
     auth: String,
 }
+
+/// Tor's SOCKS extension: resolve a name through the network.
+const CMD_RESOLVE: u8 = 0xF0;
 
 /// Reads the SOCKS5 greeting, optional username/password (RFC 1929) and
 /// CONNECT request. Returns None after replying with an error.
@@ -183,12 +187,12 @@ async fn socks_request(s: &mut TcpStream) -> std::io::Result<Option<SocksRequest
     let mut p = [0u8; 2];
     s.read_exact(&mut p).await?;
     let port = u16::from_be_bytes(p);
-    if r[1] != 1 {
+    if r[1] != 1 && r[1] != CMD_RESOLVE {
         reply(s, REP_CMD_UNSUPPORTED).await?;
         return Ok(None);
     }
     match host {
-        Some(host) => Ok(Some(SocksRequest { host, port, auth })),
+        Some(host) => Ok(Some(SocksRequest { cmd: r[1], host, port, auth })),
         None => {
             reply(s, REP_FAILURE).await?;
             Ok(None)
@@ -218,6 +222,27 @@ async fn socks_conn(node: Arc<PhiNode>, mut s: TcpStream) -> std::io::Result<()>
     let app = s.peer_addr().map(|a| a.ip().to_string()).unwrap_or_default();
     let Some(req) = socks_request(&mut s).await? else { return Ok(()) };
     let port = req.port;
+    if req.cmd == CMD_RESOLVE {
+        if route(&req.host) != Route::Exit {
+            return reply(&mut s, REP_NOT_ALLOWED).await;
+        }
+        let isolation = format!("{app}|{}", req.auth);
+        return match node.exit_resolve(&req.host, &isolation).await {
+            Ok(addrs) => {
+                let mut out = vec![5, REP_OK, 0];
+                match addrs[0] {
+                    std::net::IpAddr::V4(v) => { out.push(1); out.extend_from_slice(&v.octets()); }
+                    std::net::IpAddr::V6(v) => { out.push(4); out.extend_from_slice(&v.octets()); }
+                }
+                out.extend_from_slice(&[0, 0]);
+                s.write_all(&out).await
+            }
+            Err(e) => {
+                debug!("socks: resolve: {e}");
+                reply(&mut s, REP_HOST_UNREACHABLE).await
+            }
+        };
+    }
     match route(&req.host) {
         Route::Refuse => {
             debug!("socks: refusing malformed .phinet name");

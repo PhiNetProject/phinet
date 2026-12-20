@@ -555,6 +555,8 @@ pub struct PhiNode {
     pub exit_policy: RwLock<crate::exit_policy::ExitPolicy>,
     /// Exit circuits kept per stream-isolation key.
     pub(crate) exit_circuits: exit_stream::ExitCircuits,
+    /// Clients waiting on RELAY_RESOLVED, by circuit and stream id.
+    pub(crate) resolve_waiters: exit_stream::ResolveWaiters,
 
     pub high_security: bool,
 
@@ -752,6 +754,7 @@ impl PhiNode {
             exit_writers:  ARwLock::new(HashMap::new()),
             exit_policy:   RwLock::new(crate::exit_policy::ExitPolicy::default()),
             exit_circuits: Default::default(),
+            resolve_waiters: Default::default(),
             high_security: false,
             shutdown:      Arc::new(tokio::sync::Notify::new()),
             shutdown_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1292,6 +1295,22 @@ mod handshake_tests {
         let got = read_all(&mut r, DOWN).await;
         assert_eq!(got.len(), DOWN, "download stopped short");
         assert!(got.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8), "download corrupted");
+    }
+
+    /// The exit answers a lookup with public addresses only: a name that
+    /// resolves to loopback gets no answer, so an exit can't be used to map
+    /// its own network.
+    #[tokio::test]
+    async fn exits_resolve_names_but_never_answer_with_private_addresses() {
+        let a = node(7985);
+        let b = node(7986);
+        link(&a, &b).await;
+        let path = a.com_circuit_path(1).await;
+        let cid = Arc::clone(&a).build_circuit(path).await.unwrap();
+        let got = a.resolve_on(cid, "8.8.8.8").await.unwrap();
+        assert_eq!(got, vec!["8.8.8.8".parse::<std::net::IpAddr>().unwrap()]);
+        assert!(a.resolve_on(cid, "localhost").await.is_err());
+        assert!(a.resolve_on(cid, "10.1.2.3").await.is_err());
     }
 
     /// Streams with one isolation key share a circuit; another key gets its
