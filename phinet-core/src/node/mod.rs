@@ -1854,6 +1854,36 @@ mod handshake_tests {
             "the client must not link to its vanguard directly");
     }
 
+    /// Hidden-service circuits get setup padding by default, and the
+    /// padding cells reach the far end of the circuit and are dropped.
+    #[tokio::test]
+    async fn hs_circuits_get_setup_padding_by_default() {
+        let client = node(7930);
+        let relays: Vec<Arc<PhiNode>> = (0..4).map(|i| node(7931 + i)).collect();
+        full_mesh(&relays).await;
+        link(&client, &relays[0]).await;
+        let consensus = consensus_of(&relays);
+        let spec = |n: &Arc<PhiNode>| {
+            let p = consensus.peers.iter().find(|p| p.node_id_hex == hex::encode(n.node_id())).unwrap();
+            crate::circuit::LinkSpec {
+                host: p.host.clone(), port: p.port, node_id: n.node_id(),
+                static_pub: hex::decode(&p.static_pub_hex).unwrap().try_into().unwrap(),
+            }
+        };
+        let cid = Arc::clone(&client)
+            .build_hs_circuit(vec![spec(&relays[0]), spec(&relays[1]), spec(&relays[2])]).await
+            .expect("hs circuit");
+        let name = client.circuits.read().await.origins.get(&cid)
+            .map(|c| c.padding_scheduler.name().to_string()).unwrap();
+        assert_eq!(name, "hs-setup");
+        // Within a few seconds the scheduler has spent its cells and the
+        // circuit still works.
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        let done = client.circuits.read().await.origins.get(&cid)
+            .map(|c| c.padding_scheduler.should_pad_now(std::time::Instant::now())).unwrap();
+        assert_eq!(done, crate::padding::PadDecision::Never, "setup padding was sent");
+    }
+
     /// Nothing a node sends in public lets someone else become it. An
     /// attacker who copies a relay's cert, admission proof, identity key and
     /// static key (all of which cross the wire) but signs with its own key

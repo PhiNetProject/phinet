@@ -784,6 +784,7 @@ impl PhiNode {
 
         const MAX_SLEEP: Duration = Duration::from_secs(5);
         const MIN_SLEEP: Duration = Duration::from_millis(50);
+        let mut idle_polls = 0u32;
 
         loop {
             // Snapshot what we need from the circuit and drop the lock
@@ -802,7 +803,10 @@ impl PhiNode {
             // so the pump can pick up a scheduler that's swapped in
             // later via set_padding_scheduler. Sleep ~5s and re-check.
             if scheduler_name == "none" {
-                tokio::time::sleep(MAX_SLEEP).await;
+                // Short at first, so a scheduler installed just after the
+                // build (HS setup padding) starts while the circuit is new.
+                tokio::time::sleep(if idle_polls < 10 { MIN_SLEEP * 2 } else { MAX_SLEEP }).await;
+                idle_polls += 1;
                 continue;
             }
 
@@ -875,6 +879,15 @@ impl PhiNode {
         Ok(cid)
     }
 
+    /// The padding an HS circuit gets: the operator's scheduler if one is
+    /// set, otherwise prop 302-style setup padding, fresh per circuit.
+    pub(super) async fn hs_padding_for_circuit(&self) -> Arc<dyn crate::padding::PaddingScheduler> {
+        match self.hs_padding_scheduler.read().await.clone() {
+            Some(s) => s,
+            None => Arc::new(crate::padding::SetupPadding::new_random()),
+        }
+    }
+
     /// Build an HS-related circuit using layer-2 vanguards for hop 2.
     ///
     /// HS-related circuits include:
@@ -904,7 +917,7 @@ impl PhiNode {
         if candidate_path.len() < 2 {
             // Vanguards only matter for ≥2-hop circuits. Fall through
             // to regular build for trivial cases.
-            return Arc::clone(&self).build_circuit(candidate_path).await;
+            return Arc::clone(&self).build_circuit_with_padding(candidate_path, self.hs_padding_for_circuit().await).await;
         }
 
         let mut path = candidate_path.clone();
@@ -928,7 +941,7 @@ impl PhiNode {
                     tracing::warn!("vanguard has malformed node_id, falling back to candidate");
                     // Fall through to populating with the candidate
                     self.populate_vanguard(&path[1]);
-                    return Arc::clone(&self).build_circuit(path).await;
+                    return Arc::clone(&self).build_circuit_with_padding(path, self.hs_padding_for_circuit().await).await;
                 }
             };
             let vg_static_pub: [u8; 32] = match hex::decode(&vg.static_pub_hex)
@@ -937,7 +950,7 @@ impl PhiNode {
                 Some(b) => b,
                 None => {
                     self.populate_vanguard(&path[1]);
-                    return Arc::clone(&self).build_circuit(path).await;
+                    return Arc::clone(&self).build_circuit_with_padding(path, self.hs_padding_for_circuit().await).await;
                 }
             };
 
@@ -955,7 +968,7 @@ impl PhiNode {
             };
 
             // Build, then mark vanguard as used on success
-            let result = Arc::clone(&self).build_circuit(path).await;
+            let result = Arc::clone(&self).build_circuit_with_padding(path, self.hs_padding_for_circuit().await).await;
             if result.is_ok() {
                 self.vanguards.mark_used(&vg.node_id_hex);
             } else {
@@ -967,7 +980,7 @@ impl PhiNode {
         // No vanguards populated yet — use candidate path as-is and
         // populate the vanguard set with hop 2 for next time.
         self.populate_vanguard(&path[1]);
-        Arc::clone(&self).build_circuit(path).await
+        Arc::clone(&self).build_circuit_with_padding(path, self.hs_padding_for_circuit().await).await
     }
 
     pub(super) fn populate_vanguard(&self, hop: &crate::circuit::LinkSpec) {
