@@ -510,7 +510,7 @@ impl PhiNode {
         // must not block its own replacement.
         // The check and the insert MUST be one critical section — see below.
 
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(256);
+        let (tx, rx) = mpsc::channel::<crate::wire::Message>(256);
         let queues = Arc::new(CellQueues::new());
         let peer = Arc::new(PeerConn {
             info: info.clone(),
@@ -518,6 +518,7 @@ impl PhiNode {
             session: Arc::clone(&session),
             last_seen: AtomicU64::new(crate::com::now_secs()),
             remote_ip,
+            opened: crate::com::now_secs(),
             queues: Arc::clone(&queues),
             tasks: std::sync::Mutex::new(Vec::new()),
         });
@@ -567,9 +568,21 @@ impl PhiNode {
             let now       = crate::com::now_secs();
             let mut peers = self.peers.write().await;
             match peers.get(&info.node_id) {
+                // A young live link: lowest session id wins, the same choice
+                // at both ends. Idleness is not used here, because a young
+                // link is silent until the other end registers it.
+                // See CROSSED_DIAL_SECS.
                 Some(existing)
                     if !existing.sender.is_closed()
-                       && existing.idle_secs(now) <= DUP_LIVE_SECS =>
+                       && now.saturating_sub(existing.opened) <= CROSSED_DIAL_SECS
+                       && session.id() < existing.session.id() =>
+                {
+                    peers.insert(info.node_id, Arc::clone(&peer))
+                }
+                Some(existing)
+                    if !existing.sender.is_closed()
+                       && (now.saturating_sub(existing.opened) <= CROSSED_DIAL_SECS
+                           || existing.idle_secs(now) <= DUP_LIVE_SECS) =>
                 {
                     // Logged at info!, not debug!. This branch is the other
                     // half of every flap: the rejecting side said nothing
@@ -585,7 +598,7 @@ impl PhiNode {
         };
         // Never leave an orphan pumping padding down a forgotten socket.
         if let Some(old) = displaced {
-            info!("replaced stale link to {}…", &hex::encode(info.node_id)[..12]);
+            info!("replaced link to {}… (stale, or lost the duplicate tie-break)", &hex::encode(info.node_id)[..12]);
             old.close();
         }
 
@@ -634,9 +647,14 @@ impl PhiNode {
             let mut wr = writer;
             let mut rx = rx;
             loop {
-                // Control first.
+                // Control first. Every frame is sealed here, in the one task
+                // that writes, so seal order is wire order for all traffic.
                 match rx.try_recv() {
-                    Ok(frame) => {
+                    Ok(msg) => {
+                        let frame = match crate::wire::frame_message(&wsession, &msg) {
+                            Ok(f) => f,
+                            Err(e) => { debug!("framing control message: {}", e); continue; }
+                        };
                         if wr.write_all(&frame).await.is_err() { break; }
                         if wr.flush().await.is_err()           { break; }
                         continue;
@@ -644,9 +662,7 @@ impl PhiNode {
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => break,
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
                 }
-                // Then whichever circuit the scheduler picks. Sealing happens
-                // here, so seal order is wire order and the peer's nonce
-                // counter always advances by one.
+                // Then whichever circuit the scheduler picks, sealed here too.
                 if let Some((_cid, msg)) = wq.pop_next() {
                     let frame = match crate::wire::frame_message(&wsession, &msg) {
                         Ok(f) => f,
@@ -661,7 +677,11 @@ impl PhiNode {
                 // — it stays queued and we come back for it.
                 tokio::select! {
                     r = rx.recv() => match r {
-                        Some(frame) => {
+                        Some(msg) => {
+                            let frame = match crate::wire::frame_message(&wsession, &msg) {
+                                Ok(f) => f,
+                                Err(e) => { debug!("framing control message: {}", e); continue; }
+                            };
                             if wr.write_all(&frame).await.is_err() { break; }
                             if wr.flush().await.is_err()           { break; }
                         }

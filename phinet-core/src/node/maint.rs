@@ -567,6 +567,7 @@ impl PhiNode {
                 session: Arc::clone(&peer.session),
                 last_seen: AtomicU64::new(crate::com::now_secs()),
                 remote_ip: peer.remote_ip,
+                opened:  peer.opened,
                 // Same link, same pending cells — a rename mustn't drop
                 // traffic already queued for it.
                 queues: Arc::clone(&peer.queues),

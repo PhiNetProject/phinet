@@ -440,15 +440,22 @@ impl PhiNode {
         match crate::relay_desc::verify(&d, pinned.as_deref(), crate::com::now_secs()) {
             Ok(()) => {
                 let mut map = self.descriptors.write().unwrap();
-                // Is this actually new information? Compare against the stored
-                // copy; an identical re-send is stored (refreshing it) but must
-                // NOT be re-gossiped, or the flood never stops.
-                let is_new_or_changed = match map.get(&d.node_id_hex) {
-                    Some(existing) => existing.signature_hex != d.signature_hex,
+                // Only a strictly newer descriptor is news. A relay re-signs
+                // its descriptor with a fresh `published` on every new link,
+                // so several versions circulate at once; treating "different
+                // signature" as news let an older version overwrite a newer
+                // one and be re-gossiped, and two versions then chased each
+                // other around the mesh indefinitely (thousands per second per
+                // node). Older or repeated versions are neither stored nor
+                // forwarded, so each version spreads once and then stops.
+                let newer = match map.get(&d.node_id_hex) {
+                    Some(existing) => d.published > existing.published,
                     None => true,
                 };
-                map.insert(d.node_id_hex.clone(), d);
-                is_new_or_changed
+                if newer {
+                    map.insert(d.node_id_hex.clone(), d);
+                }
+                newer
             }
             Err(e) => {
                 debug!("rejecting descriptor for {}: {:?}",
@@ -1003,6 +1010,7 @@ impl PhiNode {
     /// Tear down an origin circuit. Sends DESTROY upstream and removes
     /// local state.
     pub async fn destroy_circuit(&self, cid: crate::circuit::CircuitId) -> Result<()> {
+        self.hs_streams.write().await.remove(&cid);
         use crate::circuit::{Cell, CellCommand};
 
         let guard_peer = {

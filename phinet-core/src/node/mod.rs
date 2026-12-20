@@ -44,6 +44,25 @@ pub const STALE_PEER_SECS:   u64      = 90;
 /// seconds already means the link is not carrying anything.
 pub const DUP_LIVE_SECS:     u64      = 5;
 
+/// While a link is younger than this, duplicates for the same peer are
+/// resolved by session id (lowest wins) instead of by "first registered" or
+/// by idleness.
+///
+/// Both ends must keep the same socket. Each end registers a socket when its
+/// own side of the handshake finishes, and the two ends can do that seconds
+/// apart (the initiator waits up to HANDSHAKE_TIMEOUT for the ACK). "First
+/// registered wins" let each end keep a different socket and close the one
+/// the other end kept, leaving no link. The idle check made it worse: a link
+/// whose other end had not registered yet received nothing, looked stale
+/// after DUP_LIVE_SECS, and was swapped for a socket the other end had
+/// already closed. The session id is the same at both ends of a socket, so
+/// both ends converge on the same one whatever order registrations arrive in.
+///
+/// Two handshake timeouts cover the widest gap between the two ends
+/// registering one socket. Older links are never replaced by a live
+/// duplicate, so an established link is not torn down by a stray redial.
+pub const CROSSED_DIAL_SECS: u64      = 2 * HANDSHAKE_TIMEOUT.as_secs();
+
 // ── Peer connection ───────────────────────────────────────────────────
 
 /// Decrements the live-link counter when the task owning a link's read half
@@ -160,7 +179,10 @@ impl CellQueues {
 
 pub struct PeerConn {
     pub info:    PeerInfo,
-    sender:      mpsc::Sender<Vec<u8>>,
+    /// Unsealed messages for the writer task, which seals each one as it
+    /// writes it so the nonce order on the wire always matches the seal
+    /// order (the peer requires strictly increasing nonces).
+    sender:      mpsc::Sender<crate::wire::Message>,
     pub session: Arc<Session>,
     /// Unix seconds of the last cell received from this peer. Because
     /// peers exchange padding at `PADDING_RATE_HZ`, a live link refreshes
@@ -174,6 +196,8 @@ pub struct PeerConn {
     /// socket: a flooder can put anything it likes in its own peer info.
     /// `None` for links we dialled out to, which we chose and don't limit.
     pub remote_ip: Option<std::net::IpAddr>,
+    /// Unix seconds when this link was registered.
+    pub opened:  u64,
     /// Circuit cells waiting to go out on this link, scheduled rather than
     /// queued FIFO. See `circuit_sched`.
     pub queues: Arc<CellQueues>,
@@ -233,8 +257,11 @@ impl PeerConn {
         // reassembles symmetrically. All cells of this message are one
         // contiguous buffer so they can't interleave with another
         // message's cells on the connection writer.
-        let frame = crate::wire::frame_message(&self.session, msg)?;
-        self.sender.send(frame).await.map_err(|_| Error::Closed)
+        // Sealing (which assigns the nonce) happens in the writer task, not
+        // here: sealing here and enqueueing after let two concurrent senders
+        // put frames on the wire out of nonce order, and the peer dropped the
+        // link with an authentication failure.
+        self.sender.send(msg.clone()).await.map_err(|_| Error::Closed)
     }
 
     /// Best-effort send: drop the frame if this link's queue is full rather
@@ -255,10 +282,7 @@ impl PeerConn {
     pub fn is_closed(&self) -> bool { self.sender.is_closed() }
 
     pub fn try_send_msg(&self, msg: &Message) -> bool {
-        match crate::wire::frame_message(&self.session, msg) {
-            Ok(frame) => self.sender.try_send(frame).is_ok(),
-            Err(_)    => false,
-        }
+        self.sender.try_send(msg.clone()).is_ok()
     }
 
     /// Send a circuit cell, scheduled against this link's other circuits.
@@ -439,6 +463,20 @@ pub struct PhiNode {
         tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     >>,
 
+    /// Live hidden-service streams (both roles), keyed by the rendezvous
+    /// circuit carrying them. Inbound e2e DATA on such a circuit is
+    /// delivered here instead of to a fetch collector. See `hs_stream`.
+    hs_streams: ARwLock<HashMap<
+        crate::circuit::CircuitId,
+        tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    >>,
+
+    /// Hidden-service side: acceptors for streams, by virtual port.
+    hs_stream_listeners: ARwLock<HashMap<
+        u16,
+        tokio::sync::mpsc::UnboundedSender<hs_stream::HsStream>,
+    >>,
+
     /// Monotonic sequence number for our own cert rotations.
     /// Starts at 0; each rotation broadcast increments and includes it,
     /// so peers can reject replays and out-of-order announcements.
@@ -601,9 +639,7 @@ impl PhiNode {
             guard_sample_path: std::sync::RwLock::new(None),
             guards:        ARwLock::new(Vec::new()),
             guard_mgr: {
-                let dir = dirs::home_dir()
-                    .unwrap_or_else(|| std::path::PathBuf::from("."))
-                    .join(".phinet");
+                let dir = node_state_dir();
                 let path = dir.join("guards.json");
                 Arc::new(crate::guards::GuardManager::open(path).unwrap_or_else(|e| {
                     warn!("guards: persistence disabled: {}", e);
@@ -613,9 +649,7 @@ impl PhiNode {
                 }))
             },
             vanguards: {
-                let dir = dirs::home_dir()
-                    .unwrap_or_else(|| std::path::PathBuf::from("."))
-                    .join(".phinet");
+                let dir = node_state_dir();
                 let path = dir.join("vanguards.json");
                 Arc::new(crate::vanguards::Vanguards::open(path).unwrap_or_else(|e| {
                     warn!("vanguards: persistence disabled: {}", e);
@@ -630,6 +664,8 @@ impl PhiNode {
             rendezvous_waiters:    ARwLock::new(HashMap::new()),
             hs_lookup_waiters:     ARwLock::new(HashMap::new()),
             hs_response_collectors: ARwLock::new(HashMap::new()),
+            hs_streams:            ARwLock::new(HashMap::new()),
+            hs_stream_listeners:   ARwLock::new(HashMap::new()),
             rotation_seq:          AtomicU64::new(0),
             hs_rx:             AtomicU64::new(0),
             hs_rx_verify_fail: AtomicU64::new(0),
@@ -711,12 +747,32 @@ impl PhiNode {
 // directory, hidden services, maintenance) so the seams sit where the
 // subsystems actually meet.
 
+/// Where a node keeps its guard and vanguard state: `~/.phinet`.
+///
+/// Test builds give every node its own temporary directory instead, so
+/// tests running in parallel cannot overwrite each other's guard sets, and
+/// `cargo test` on a relay never touches that relay's real guard file.
+#[cfg(not(test))]
+fn node_state_dir() -> std::path::PathBuf {
+    dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from(".")).join(".phinet")
+}
+
+#[cfg(test)]
+fn node_state_dir() -> std::path::PathBuf {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let d = std::env::temp_dir().join(format!("phinet-test-{}-{n}", std::process::id()));
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
 mod link;      // listener, handshake, connect, peer registration, dispatch
 mod com;       // end-to-end messaging and groups
 mod circuit;   // onion, circuit cells, rendezvous plumbing, exit streams
 mod dht;       // DHT lookups, HS descriptor lookup, board
 mod api;       // public node API and circuit-building API
 mod hs;        // hidden-service / rendezvous API
+pub mod hs_stream; // long-lived bidirectional streams to hidden services
 mod maint;     // background maintenance loops
 
 
@@ -1657,6 +1713,224 @@ mod handshake_tests {
             "reassembled body length must match ({} vs {})", resp.body.len(), big.len());
         assert_eq!(resp.body, big,
             "every chunk must reassemble in order, byte-for-byte");
+    }
+
+    /// Descriptor gossip must terminate. A relay re-signs its descriptor with
+    /// a fresh `published` time on every new link, so several versions of it
+    /// circulate at once. Only a strictly newer version is news: an older or
+    /// repeated one must be neither stored (it would overwrite the newer) nor
+    /// re-gossiped (two versions chasing each other flooded every node with
+    /// thousands of descriptors per second).
+    #[tokio::test]
+    async fn only_newer_relay_descriptors_are_news() {
+        let a = node(7411);
+        let k = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        let x_id = [0x77u8; 32];
+        assert!(a.pin_signing_key(x_id, hex::encode(k.verifying_key().to_bytes())));
+        let now = crate::com::now_secs();
+        let desc = |published: u64| crate::relay_desc::build(
+            &k, hex::encode(x_id), "10.9.0.1".into(), 7700, hex::encode([5u8; 32]),
+            String::new(), "default".into(), published);
+        let stored = |a: &Arc<PhiNode>| a.known_descriptors().into_iter()
+            .find(|d| d.node_id_hex == hex::encode(x_id)).map(|d| d.published);
+
+        assert!(a.accept_descriptor(desc(now - 10)), "first sighting is news");
+        assert!(!a.accept_descriptor(desc(now - 20)), "an older version is not news");
+        assert_eq!(stored(&a), Some(now - 10), "and must not overwrite the newer one");
+        assert!(!a.accept_descriptor(desc(now - 10)), "a repeat is not news");
+        assert!(a.accept_descriptor(desc(now)), "a newer version is news");
+        assert!(!a.accept_descriptor(desc(now - 10)), "the superseded version stays dead");
+        assert_eq!(stored(&a), Some(now));
+    }
+
+    /// Concurrent senders on one link must reach the wire in the order their
+    /// frames were sealed: the peer decrypts with a strictly increasing nonce
+    /// counter, and one frame out of order fails authentication and kills the
+    /// link. Gossip bursts (a new node joining) are exactly such concurrency.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_senders_keep_link_nonces_in_order() {
+        use crate::wire::{Message, Padding};
+        let a = node(7401);
+        let b = node(7402);
+        link(&a, &b).await;
+        let (a_id, b_id) = (a.node_id(), b.node_id());
+        let conn = a.peers.read().await.get(&b_id).cloned().expect("a linked to b");
+        let mut tasks = vec![];
+        for t in 0..8u32 {
+            let c = Arc::clone(&conn);
+            tasks.push(tokio::spawn(async move {
+                for k in 0..300u32 {
+                    let m = Message::Padding(Padding { data: format!("{t}-{k}") });
+                    if k % 3 == 0 {
+                        c.try_send_msg(&m);
+                    } else {
+                        let _ = c.send_msg(&m).await;
+                    }
+                    if k % 7 == 0 {
+                        let _ = c.send_circuit_msg(t, m.clone());
+                    }
+                    if k % 50 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!conn.is_closed(), "sender's link must survive concurrent sends");
+        assert!(b.peers.read().await.contains_key(&a_id),
+                "receiver must not drop the link on an authentication failure");
+    }
+
+    // ── Bidirectional hidden-service streams ──────────────────────────
+
+    /// Client, HS and six relays, meshed; the HS has a published-style
+    /// descriptor (and a one-page site, so GET can be checked alongside).
+    async fn stream_setup(base: u16) -> (Arc<PhiNode>, Arc<PhiNode>, crate::wire::HsDescriptor,
+                                         crate::directory::ConsensusDocument) {
+        let client = node(base);
+        let hs     = node(base + 1);
+        let relays: Vec<Arc<PhiNode>> = (0..6).map(|i| node(base + 10 + i)).collect();
+        let mut all = vec![Arc::clone(&client), Arc::clone(&hs)];
+        all.extend(relays.iter().cloned());
+        full_mesh(&all).await;
+        {
+            let n = Arc::clone(&hs);
+            tokio::spawn(async move { n.hs_rendezvous_drain_loop().await });
+        }
+        let svc = hs.register_hs("streamsvc").await;
+        hs.store.create_service(&svc.hs_id, "streamsvc", "00").await.unwrap();
+        hs.store.put_file(&svc.hs_id, "/index.html", b"page").await.unwrap();
+        let mut desc = svc.descriptor(Some(&hs.host), Some(hs.port));
+        desc.intro_pub     = hex::encode(hs.static_pub());
+        desc.intro_node_id = hex::encode(hs.node_id());
+        let desc = crate::hs_identity::sign_descriptor(
+            &svc.identity, desc, crate::hs_identity::current_epoch());
+        client.dht.put_hs(&desc);
+        (client, hs, desc, consensus_of(&relays))
+    }
+
+    /// Retries a rendezvous the way the daemon does: a random path draw on a
+    /// small network can make a relay extend to itself, which just times
+    /// out. A refusal from the service is an answer, not retried.
+    async fn connect_retry(client: &Arc<PhiNode>, desc: &crate::wire::HsDescriptor,
+                           consensus: &crate::directory::ConsensusDocument, port: u16)
+                           -> Result<hs_stream::HsStream> {
+        let mut last = None;
+        for _ in 0..4 {
+            match Arc::clone(client).hs_connect(desc, &[], consensus, port).await {
+                Ok(s) => return Ok(s),
+                Err(e) if e.to_string().contains("refused") => return Err(e),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap())
+    }
+
+    async fn fetch_retry(client: &Arc<PhiNode>, desc: &crate::wire::HsDescriptor,
+                         consensus: &crate::directory::ConsensusDocument, path: &str)
+                         -> Result<HsFetchResponse> {
+        let mut last = None;
+        for _ in 0..4 {
+            match Arc::clone(client).hs_fetch(desc, &[], consensus, path).await {
+                Ok(r) => return Ok(r),
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap())
+    }
+
+    /// Reads from `r` until `n` bytes have arrived (or the stream closes).
+    async fn read_n(r: &mut hs_stream::HsStreamReader, n: usize) -> Vec<u8> {
+        let mut v = Vec::new();
+        while v.len() < n {
+            match tokio::time::timeout(Duration::from_secs(20), r.recv()).await {
+                Ok(Some(c)) => v.extend_from_slice(&c),
+                _ => break,
+            }
+        }
+        v
+    }
+
+    /// Full duplex over a rendezvous: the service speaks first, the client
+    /// sends a payload spanning many cells and gets it echoed back intact,
+    /// both directions at once, then the client closes and the service sees
+    /// end-of-stream.
+    #[tokio::test]
+    async fn hs_stream_full_duplex_echo_and_close() {
+        let (client, hs, desc, consensus) = stream_setup(7300).await;
+        let mut incoming = hs.listen_hs_streams(37372).await;
+        let server = tokio::spawn(async move {
+            let s = incoming.recv().await.expect("stream accepted");
+            let (mut r, w) = s.split();
+            w.send(b"hello from service").await.unwrap();
+            let mut total = 0usize;
+            while let Some(chunk) = r.recv().await {
+                total += chunk.len();
+                w.send(&chunk).await.unwrap();
+            }
+            total // returns when the client closes
+        });
+
+        let s = connect_retry(&client, &desc, &consensus, 37372).await
+            .expect("hs_connect should open a stream");
+        let (mut r, w) = s.split();
+        assert_eq!(read_n(&mut r, 18).await, b"hello from service", "service spoke first");
+
+        // 40 KB each way: ~83 cells, far beyond one relay cell
+        let blob: Vec<u8> = (0..40_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let w2 = w.clone();
+        let b2 = blob.clone();
+        let sender = tokio::spawn(async move { w2.send(&b2).await.unwrap() });
+        let echoed = read_n(&mut r, blob.len()).await;
+        sender.await.unwrap();
+        assert_eq!(echoed.len(), blob.len(), "every byte echoed back");
+        assert_eq!(echoed, blob, "in order, byte for byte");
+        assert_eq!(client.hs_stream_count().await, 1);
+
+        w.close().await;
+        let total = tokio::time::timeout(Duration::from_secs(20), server).await
+            .expect("service saw the close").unwrap();
+        assert_eq!(total, blob.len());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(client.hs_stream_count().await, 0);
+        assert_eq!(hs.hs_stream_count().await, 0, "service side released too");
+    }
+
+    /// The service ending the stream closes the client's reader.
+    #[tokio::test]
+    async fn hs_stream_service_close_reaches_client() {
+        let (client, hs, desc, consensus) = stream_setup(7330).await;
+        let mut incoming = hs.listen_hs_streams(5).await;
+        tokio::spawn(async move {
+            let s = incoming.recv().await.unwrap();
+            s.send(b"bye").await.unwrap();
+            s.close().await;
+        });
+        let s = connect_retry(&client, &desc, &consensus, 5).await.unwrap();
+        let (mut r, _w) = s.split();
+        assert_eq!(read_n(&mut r, 3).await, b"bye");
+        let end = tokio::time::timeout(Duration::from_secs(20), r.recv()).await
+            .expect("close should arrive, not hang");
+        assert!(end.is_none(), "reader sees end-of-stream");
+    }
+
+    /// A port with no listener is refused, and page fetches keep working on
+    /// the same service while a stream is open.
+    #[tokio::test]
+    async fn hs_stream_refuses_unknown_port_and_coexists_with_get() {
+        let (client, hs, desc, consensus) = stream_setup(7360).await;
+        let err = connect_retry(&client, &desc, &consensus, 9999).await
+            .err().expect("no listener on 9999");
+        assert!(err.to_string().contains("refused"), "{err}");
+        let mut incoming = hs.listen_hs_streams(1).await;
+        let s = connect_retry(&client, &desc, &consensus, 1).await.unwrap();
+        let _srv = incoming.recv().await.unwrap();
+        let page = fetch_retry(&client, &desc, &consensus, "/").await.unwrap();
+        assert_eq!(page.body, b"page");
+        s.send(b"still alive").await.expect("stream unaffected by the fetch");
     }
 
     /// Two peers dialling each other at the same moment must converge on

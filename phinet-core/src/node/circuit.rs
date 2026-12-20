@@ -259,6 +259,11 @@ impl PhiNode {
                                             .read().await
                                             .get(&cell.circ_id).cloned();
                                         drop(mgr);
+                                        // A live stream (either role) takes
+                                        // the data before fetch handling.
+                                        if self.route_hs_stream_data(cell.circ_id, &rc.data).await {
+                                            return;
+                                        }
                                         if let Some(tx) = collector {
                                             // Client role: deliver to hs_fetch.
                                             let _ = tx.send(rc.data.clone());
@@ -343,6 +348,8 @@ impl PhiNode {
                                     // sees the channel close.
                                     if _hop == usize::MAX {
                                         drop(mgr);
+                                        // the other side closed its stream
+                                        self.drop_hs_stream(cell.circ_id).await;
                                         self.hs_response_collectors
                                             .write().await
                                             .remove(&cell.circ_id);
@@ -653,6 +660,8 @@ impl PhiNode {
                 let partner = mgr.bridge_partner((from_peer, cell.circ_id));
                 mgr.destroy(from_peer, cell.circ_id);
                 drop(mgr);
+                // a stream riding this circuit is gone with it
+                self.drop_hs_stream(cell.circ_id).await;
                 if let Some((pp, pc)) = partner {
                     use crate::circuit::{Cell, CellCommand as CC};
                     if let Ok(dcell) = Cell::with_payload(pc, CC::Destroy, &[0]) {
@@ -1689,6 +1698,12 @@ impl PhiNode {
                 debug!("serve_hs_request: circ {:?} has no e2e keys", rp_cid);
                 return;
             }
+        }
+
+        // Stream request rather than a page fetch.
+        if request.starts_with(super::hs_stream::STREAM_OPEN) {
+            Arc::clone(&self).accept_hs_stream(rp_cid, &request).await;
+            return;
         }
 
         let line = String::from_utf8_lossy(&request);

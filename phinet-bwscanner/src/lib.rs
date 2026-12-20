@@ -112,9 +112,14 @@ struct SrvPending {
 /// commitment for the second. It only *advances* — turning next period's
 /// value into this period's — when the clock has actually moved on.
 fn srv_contribution(authority_pub_hex: &str, period: u64) -> (String, String) {
+    srv_contribution_at(&srv_state_path(), authority_pub_hex, period)
+}
+
+/// `srv_contribution` with the state file given explicitly, so tests don't
+/// have to point the process-wide HOME at a temp dir.
+fn srv_contribution_at(path: &std::path::Path, authority_pub_hex: &str, period: u64) -> (String, String) {
     use phinet_core::shared_random as srv;
 
-    let path = srv_state_path();
     let mut st: SrvPending = std::fs::read_to_string(&path).ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
@@ -529,10 +534,15 @@ mod srv_idempotency_tests {
     use phinet_core::shared_random as srv;
 
     // Drive srv_contribution against a temp state file, simulating the clock.
+    //
+    // The state file is passed in, not found through HOME. These tests used
+    // to point the process-wide HOME at their temp dir, and the scanner tests
+    // running in parallel call `Scanner::run`, which writes the SRV state for
+    // the real current period to $HOME. Whenever that write landed in a temp
+    // dir mid-test, the test's state jumped to the real period and the
+    // period-101 reveal came back empty.
     fn run(dir: &std::path::Path, auth: &str, period: u64) -> (String, String) {
-        // srv_state_path() derives from identity_path(); point HOME at dir.
-        std::env::set_var("HOME", dir);
-        srv_contribution(auth, period)
+        srv_contribution_at(&dir.join(".phinet").join("srv_pending.json"), auth, period)
     }
 
     #[test]

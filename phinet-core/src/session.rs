@@ -30,6 +30,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// The per-connection id. Both ends of one connection compute the same
+    /// value, so it can break ties between duplicate links the same way on
+    /// both sides.
+    pub fn id(&self) -> &[u8; 16] { &self.session_id }
+
     pub fn new(shared: &[u8], initiator: bool) -> Self {
         // Derive 64 bytes for keys + 16 bytes for session_id from
         // domain-separated KDF info labels. The session_id binds
