@@ -121,9 +121,11 @@ pub struct PeerEntry {
     pub static_pub_hex: String,
     /// Bitflags from `PeerFlags`.
     pub flags:         u32,
-    /// Median observed bandwidth in kilobytes/sec — used as a weight
-    /// in path selection so high-bandwidth peers carry proportionally
-    /// more circuits.
+    /// Path-selection weight: the median across authorities of each one's
+    /// measurement relative to the network mean, where 1000 is a relay at
+    /// the mean (see `phinet_bwscanner::scale_to_network_mean`). Despite the
+    /// name it isn't KB/s; the field keeps its name so the wire format and
+    /// signatures don't change.
     pub bandwidth_kbs: u32,
     /// Compact summary of the peer's exit policy: empty for non-exit,
     /// "default" for the standard exit policy, or a custom encoding

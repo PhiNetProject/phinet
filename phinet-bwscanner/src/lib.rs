@@ -78,6 +78,29 @@ pub fn candidates(
     out
 }
 
+/// What one relay's weight is when it measures exactly the network mean.
+pub const WEIGHT_AT_MEAN: u32 = 1000;
+
+/// Turn this authority's raw measurements into consensus weights: each
+/// relay's speed relative to the mean of the relays it reached, times
+/// `WEIGHT_AT_MEAN`.
+///
+/// Raw KB/s depends on where the scanner sits. An authority on a slow link
+/// measures every relay slowly, one on a fast link measures them all fast,
+/// and the median the consensus takes across authorities then mixes two
+/// scales. What a client needs is each relay's share of the traffic, which
+/// every vantage point agrees on even when their absolute numbers don't.
+/// That's the ratio sbws and TorFlow vote (bandwidth-file-spec).
+pub fn scale_to_network_mean(raw: &HashMap<String, u32>) -> HashMap<String, u32> {
+    let up: Vec<(&String, u32)> = raw.iter().filter(|(_, &b)| b > 0).map(|(k, &b)| (k, b)).collect();
+    if up.is_empty() { return HashMap::new(); }
+    let mean = up.iter().map(|(_, b)| *b as f64).sum::<f64>() / up.len() as f64;
+    up.into_iter().map(|(k, b)| {
+        let w = (b as f64 / mean * WEIGHT_AT_MEAN as f64).round().max(1.0);
+        (k.clone(), w.min(u32::MAX as f64) as u32)
+    }).collect()
+}
+
 /// Configuration for a scan run.
 #[derive(Clone, Debug)]
 pub struct ScanConfig {
@@ -310,8 +333,9 @@ impl Scanner {
         let relays: Vec<&PeerEntry> = relays.iter().filter(|p| {
             measurements.get(&p.node_id_hex).map_or(false, |m| m.success) || p.flags & running != 0
         }).collect();
+        let weights = scale_to_network_mean(&bw);
         let mut peers: Vec<PeerEntry> = relays.iter().map(|p| {
-            let measured_bw = measurements.get(&p.node_id_hex).map(|m| m.bw_kbs).unwrap_or(0);
+            let measured_bw = weights.get(&p.node_id_hex).copied().unwrap_or(0);
             PeerEntry {
                 node_id_hex:    p.node_id_hex.clone(),
                 host:           p.host.clone(),
@@ -510,6 +534,25 @@ mod tests {
         assert_eq!(ids, ["aa", "ee"]);
     }
 
+    /// Two authorities whose links differ tenfold vote the same weights.
+    #[tokio::test]
+    async fn weights_are_relative_to_the_network_not_the_scanner() {
+        let vote_with = |scale: u32| async move {
+            let transport = MockTransport {
+                observations: [("aa", 100), ("bb", 300), ("cc", 200)].into_iter()
+                    .map(|(k, v)| (k.to_string(), v * scale)).collect(),
+                unreachable: HashSet::new(), calls: Arc::new(AtomicUsize::new(0)),
+            };
+            let scanner = Scanner::new(Box::new(transport), ScanConfig::default());
+            let auth = DirectoryAuthority::generate("phinet-test");
+            scanner.run(&[peer("aa"), peer("bb"), peer("cc")], &auth).await
+                .peers.into_iter().map(|p| p.bandwidth_kbs).collect::<Vec<_>>()
+        };
+        let slow = vote_with(1).await;
+        assert_eq!(slow, [500, 1500, 1000]);
+        assert_eq!(vote_with(10).await, slow);
+    }
+
     /// Scans in tests must not write the real authority state file.
     #[tokio::test]
     async fn tests_never_touch_the_real_srv_state() {
@@ -545,8 +588,9 @@ mod tests {
         phinet_core::directory::verify_vote(&vote).expect("vote must self-verify");
         let aaaa = vote.peers.iter().find(|p| p.node_id_hex == "aaaa").unwrap();
         let bbbb = vote.peers.iter().find(|p| p.node_id_hex == "bbbb").unwrap();
-        assert_eq!(aaaa.bandwidth_kbs, 1500);
-        assert_eq!(bbbb.bandwidth_kbs, 2500);
+        // Weights relative to the mean of the two (2000 KB/s).
+        assert_eq!(aaaa.bandwidth_kbs, 750);
+        assert_eq!(bbbb.bandwidth_kbs, 1250);
     }
 
     #[tokio::test]
