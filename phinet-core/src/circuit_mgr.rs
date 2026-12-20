@@ -80,6 +80,48 @@ pub type PeerId = [u8; 32];
 
 /// Client-originated circuit. Hops are in build order: `hops[0]` is
 /// the guard (the peer we have a direct TCP connection to).
+/// Authenticated SENDMEs (prop 289). The sender of DATA remembers the
+/// digest of every `CC_SENDME_INC`-th DATA cell it sends; a SENDME must
+/// echo the oldest one. A peer can't then acknowledge cells it never
+/// received to open the window and pull data faster than it reads.
+#[derive(Debug, Default)]
+pub struct SendmeAuth {
+    data_sent: u64,
+    expected:  std::collections::VecDeque<u32>,
+}
+
+/// Version byte of an authenticated SENDME body.
+pub const SENDME_V1: u8 = 1;
+
+impl SendmeAuth {
+    /// Record a cell we just stamped and are about to send.
+    pub fn note_sent(&mut self, cmd: crate::circuit::RelayCommand, digest: u32) {
+        if cmd != crate::circuit::RelayCommand::Data { return; }
+        self.data_sent += 1;
+        if self.data_sent % crate::congestion::CC_SENDME_INC as u64 == 0 {
+            self.expected.push_back(digest);
+            // A peer that never acknowledges can't grow this without bound.
+            while self.expected.len() > 1024 { self.expected.pop_front(); }
+        }
+    }
+
+    /// Check a circuit SENDME body. Consumes the expected digest only on
+    /// a match, so a bad SENDME doesn't desynchronise the good ones.
+    pub fn check(&mut self, body: &[u8]) -> bool {
+        let ok = body.len() >= 5 && body[0] == SENDME_V1
+            && self.expected.front().map(|d| d.to_be_bytes()) == Some(body[1..5].try_into().unwrap());
+        if ok { self.expected.pop_front(); }
+        ok
+    }
+
+    /// The body of the SENDME acknowledging the DATA cell with `digest`.
+    pub fn body(digest: u32) -> Vec<u8> {
+        let mut b = vec![SENDME_V1];
+        b.extend_from_slice(&digest.to_be_bytes());
+        b
+    }
+}
+
 pub struct OriginCircuit {
     pub id:   CircuitId,
     pub peer: PeerId,             // the guard peer
@@ -107,6 +149,8 @@ pub struct OriginCircuit {
     /// must match `CC_SENDME_INC` so the far end's controller frees
     /// exactly one window's worth of in-flight cells per SENDME.
     pub circ_delivered_since_sendme: i32,
+    /// Digests a circuit SENDME must echo (prop 289).
+    pub sendme_auth: SendmeAuth,
     /// Instant of the most recent activity on this circuit (cell sent
     /// or received in either direction). Used by the idle-eviction
     /// loop to drop circuits that haven't been used in
@@ -141,6 +185,7 @@ impl OriginCircuit {
             streams: std::sync::Arc::new(crate::stream::StreamMux::new()),
             cc: crate::congestion::Vegas::new(),
             circ_delivered_since_sendme: 0,
+            sendme_auth: SendmeAuth::default(),
             last_activity: std::time::Instant::now(),
             padding_scheduler: std::sync::Arc::new(crate::padding::NoPadding),
             e2e: None,
@@ -224,11 +269,13 @@ impl OriginCircuit {
         // exit circuit) we stamp at the terminal hop as before.
         let mut payload = if let Some(e2e) = self.e2e.as_mut() {
             relay.stamp_digest(&mut e2e.forward_digest);
+            self.sendme_auth.note_sent(relay.command, relay.digest);
             let mut p = relay.to_payload();
             onion_encrypt_forward(e2e, &mut p);
             p
         } else {
             relay.stamp_digest(&mut self.hops[target_hop].forward_digest);
+            self.sendme_auth.note_sent(relay.command, relay.digest);
             relay.to_payload()
         };
         // Encrypt innermost-first: target_hop down to 0
@@ -316,6 +363,8 @@ pub struct RelayCircuit {
     pub cc: crate::congestion::Vegas,
     /// Exit-side inbound DATA count for circuit SENDME emission.
     pub circ_delivered_since_sendme: i32,
+    /// Digests a circuit SENDME must echo (prop 289).
+    pub sendme_auth: SendmeAuth,
     /// Instant of the most recent cell activity on this relay circuit.
     /// Used by idle-eviction — a relay that hasn't forwarded anything
     /// in CIRCUIT_IDLE_TIMEOUT is torn down to free middle-hop state.
@@ -674,6 +723,7 @@ impl CircuitManager {
             exit_streams:      std::sync::Arc::new(crate::stream::StreamMux::new()),
             cc:                          crate::congestion::Vegas::new(),
             circ_delivered_since_sendme: 0,
+            sendme_auth: SendmeAuth::default(),
             last_activity:               std::time::Instant::now(),
         };
         self.relays.insert((from_peer, cid), rc);
@@ -1376,6 +1426,23 @@ mod tests {
     // ── Circuit-level flow control ───────────────────────────────────
 
     #[test]
+    fn sendme_must_echo_the_digest_of_a_cell_we_sent() {
+        use crate::circuit::RelayCommand;
+        let inc = crate::congestion::CC_SENDME_INC as u32;
+        let mut a = SendmeAuth::default();
+        // Nothing sent yet: an early SENDME acknowledges nothing.
+        assert!(!a.check(&SendmeAuth::body(0)));
+        assert!(!a.check(&[]), "an empty (unauthenticated) SENDME is refused");
+        for i in 1..=inc {
+            a.note_sent(RelayCommand::Data, 1000 + i);
+            a.note_sent(RelayCommand::SendMe, 7); // not DATA: not counted
+        }
+        assert!(!a.check(&SendmeAuth::body(1000 + inc - 1)), "wrong cell's digest");
+        assert!(a.check(&SendmeAuth::body(1000 + inc)));
+        assert!(!a.check(&SendmeAuth::body(1000 + inc)), "each digest acknowledges once");
+    }
+
+    #[test]
     fn origin_circuit_starts_at_init_cwnd() {
         let c = OriginCircuit::new(CircuitId(1), [0u8; 32]);
         assert_eq!(c.cc.cwnd(), crate::congestion::CC_CWND_INIT);
@@ -1462,6 +1529,7 @@ mod tests {
             exit_streams: std::sync::Arc::new(crate::stream::StreamMux::new()),
             cc:                          crate::congestion::Vegas::new(),
             circ_delivered_since_sendme: 0,
+            sendme_auth: SendmeAuth::default(),
             last_activity:               std::time::Instant::now(),
         };
         assert_eq!(rc.cc.inflight(), 0);

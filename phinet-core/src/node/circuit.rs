@@ -323,10 +323,12 @@ impl PhiNode {
                                     // (which is what send_origin_relay
                                     // stamps by default).
                                     if circ_sendme_due {
+                                        // Echo the digest of the cell that
+                                        // completed the window (prop 289).
                                         let _ = self.send_origin_relay(
                                             cell.circ_id,
                                             RelayCommand::SendMe,
-                                            Vec::new(),
+                                            crate::circuit_mgr::SendmeAuth::body(rc.digest),
                                         ).await;
                                     }
                                 }
@@ -340,7 +342,11 @@ impl PhiNode {
                                         if let Some(oc) = mgr.origins
                                             .get_mut(&cell.circ_id)
                                         {
-                                            oc.on_circ_sendme();
+                                            if oc.sendme_auth.check(&rc.data) {
+                                                oc.on_circ_sendme();
+                                            } else {
+                                                debug!("circuit SENDME doesn't match a cell we sent — ignored");
+                                            }
                                         }
                                         drop(mgr);
                                     } else {
@@ -633,6 +639,7 @@ impl PhiNode {
                                         from_peer, cell.circ_id,
                                         relay.stream_id,
                                         &relay.data,
+                                        relay.digest,
                                     ).await;
                                 }
 
@@ -651,6 +658,7 @@ impl PhiNode {
                                     self.handle_exit_sendme(
                                         from_peer, cell.circ_id,
                                         relay.stream_id,
+                                        &relay.data,
                                     ).await;
                                 }
 
@@ -838,6 +846,7 @@ impl PhiNode {
 
         let mut relay = relay;
         relay.stamp_digest(&mut rc.hop.backward_digest);
+        rc.sendme_auth.note_sent(relay.command, relay.digest);
         let mut payload = relay.to_payload();
         onion_encrypt_backward(&mut rc.hop, &mut payload);
         let prev_peer = rc.prev_peer;
@@ -1164,6 +1173,7 @@ impl PhiNode {
         cid: crate::circuit::CircuitId,
         stream_id: u16,
         data: &[u8],
+        digest: u32,
     ) {
         use tokio::io::AsyncWriteExt;
         let writer = self.exit_writers.read().await
@@ -1193,11 +1203,12 @@ impl PhiNode {
         };
         if circ_sendme_due {
             // stream_id = 0 → circuit-level SENDME
+            // Echo the digest of the cell that completed the window.
             self.send_backward_relay_stream(
                 from_peer, cid,
                 crate::circuit::RelayCommand::SendMe,
                 0,              // stream_id = 0 for circuit-level
-                Vec::new(),
+                crate::circuit_mgr::SendmeAuth::body(digest),
             ).await;
         }
     }
@@ -1226,14 +1237,20 @@ impl PhiNode {
         from_peer: [u8; 32],
         cid: crate::circuit::CircuitId,
         stream_id: u16,
+        body: &[u8],
     ) {
         // stream_id = 0 is a circuit-level SENDME, refilling the
-        // relay circuit's backward (exit→client) window. stream_id
-        // != 0 refills the stream's own window.
+        // relay circuit's backward (exit→client) window, but only if it
+        // echoes the digest of a cell we sent. stream_id != 0 refills
+        // the stream's own window.
         if stream_id == 0 {
             let mut mgr = self.circuits.write().await;
             if let Some(rc) = mgr.relays.get_mut(&(from_peer, cid)) {
-                rc.on_circ_sendme();
+                if rc.sendme_auth.check(body) {
+                    rc.on_circ_sendme();
+                } else {
+                    debug!("exit: circuit SENDME doesn't match a cell we sent — ignored");
+                }
             }
         } else {
             let streams = {
@@ -1637,6 +1654,7 @@ impl PhiNode {
 
         let oc = mgr.origins.get_mut(&cid).unwrap();
         relay.stamp_digest(&mut oc.hops[target_hop].forward_digest);
+        oc.sendme_auth.note_sent(relay.command, relay.digest);
         let mut payload = relay.to_payload();
         for i in (0..=target_hop).rev() {
             onion_encrypt_forward(&mut oc.hops[i], &mut payload);
