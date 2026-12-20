@@ -92,6 +92,8 @@ Notes on the flags:
 - **No authority flags** — a plain relay never runs vote/merge/combine. Those
   stay on your three authority boxes only. Don't add the bwscanner timers here.
 
+A new relay is RUNNING, FAST and usable as a middle hop once the authorities reach it, but it only becomes STABLE and GUARD after it has stayed up as long as the network's median relay (capped at 5 days for STABLE and 8 days for GUARD) with at least 98% weighted uptime. Each authority keeps that history in `relay_history.json` next to its identity.
+
 ## 4. Start and verify
 
 ```bash

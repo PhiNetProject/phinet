@@ -21,7 +21,9 @@
 //! attestations from a *third party* (the authority running the
 //! scanner) so the consensus doesn't depend on relay self-reports.
 
-use phinet_core::directory::{AuthorityVote, DirectoryAuthority, PeerEntry, PeerFlags};
+pub mod flags;
+
+use phinet_core::directory::{AuthorityVote, DirectoryAuthority, PeerEntry};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -74,6 +76,24 @@ pub trait MeasurementTransport: Send + Sync {
 /// The period the shared random protocol is on. Same clock as the hidden
 /// service directory ring, since that's what consumes the value.
 pub fn current_period() -> u64 { phinet_core::hs_identity::current_epoch() }
+
+/// Where this authority keeps its per-relay uptime history. Tests get a
+/// file of their own, as for the SRV state.
+fn history_path() -> std::path::PathBuf {
+    #[cfg(test)]
+    {
+        // Per test thread too, so concurrent tests don't share a history.
+        let t = std::thread::current();
+        let name = t.name().unwrap_or("t").replace("::", "-");
+        return std::env::temp_dir()
+            .join(format!("phinet-bwscanner-test-{}", std::process::id()))
+            .join(format!("relay_history-{name}.json"));
+    }
+    #[allow(unreachable_code)]
+    phinet_core::store::identity_path()
+        .parent().map(|d| d.join("relay_history.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("relay_history.json"))
+}
 
 /// Where this authority keeps the value it has committed to but not yet
 /// revealed.
@@ -217,39 +237,30 @@ impl Scanner {
         let valid_after = (now / epoch) * epoch;
         let valid_until = valid_after + epoch + self.config.vote_window_secs;
 
+        // Flags come from this authority's history of each relay, not from
+        // one scan (see `flags`).
+        let hist_path = history_path();
+        let mut history = flags::HistoryStore::load(&hist_path);
+        let mut bw: HashMap<String, u32> = HashMap::new();
+        for p in relays {
+            let ok = measurements.get(&p.node_id_hex).map_or(false, |m| m.success);
+            history.observe(&p.node_id_hex, ok, now);
+            if ok { bw.insert(p.node_id_hex.clone(), measurements[&p.node_id_hex].bw_kbs); }
+        }
+        history.prune(now);
+        let assigned = flags::assign(relays, &bw, &history, now);
+        if let Err(e) = history.save(&hist_path) {
+            tracing::warn!("could not save relay history to {}: {e}", hist_path.display());
+        }
+
         let mut peers: Vec<PeerEntry> = relays.iter().map(|p| {
-            let m = measurements.get(&p.node_id_hex);
-            let measured_bw = m.map(|m| m.bw_kbs).unwrap_or(0);
-
-            // A reachable, measured relay *earns* its flags. Previously this
-            // only toggled RUNNING, so a consensus that had degraded to
-            // RUNNING-only stayed that way forever (the vote scans the served
-            // consensus, re-adds only RUNNING, and re-emits the minimal set) —
-            // leaving no GUARD/EXIT-eligible relay and breaking circuit build.
-            let mut flags = PeerFlags::from_bits_truncate(p.flags);
-            match m {
-                Some(m) if m.success => {
-                    // Reachable with a real bandwidth measurement → grant the
-                    // core relay flags. EXIT is granted too: in this network
-                    // every operator relay is willing to serve as an exit.
-                    flags |= PeerFlags::RUNNING | PeerFlags::VALID
-                           | PeerFlags::STABLE  | PeerFlags::FAST
-                           | PeerFlags::GUARD   | PeerFlags::EXIT;
-                }
-                _ => {
-                    // Unreachable → not RUNNING, and not usable as a hop.
-                    flags.remove(PeerFlags::RUNNING);
-                    flags.remove(PeerFlags::GUARD);
-                    flags.remove(PeerFlags::EXIT);
-                }
-            }
-
+            let measured_bw = measurements.get(&p.node_id_hex).map(|m| m.bw_kbs).unwrap_or(0);
             PeerEntry {
                 node_id_hex:    p.node_id_hex.clone(),
                 host:           p.host.clone(),
                 port:           p.port,
                 static_pub_hex: p.static_pub_hex.clone(),
-                flags:          flags.bits(),
+                flags:          assigned.get(&p.node_id_hex).copied().unwrap_or(p.flags),
                 bandwidth_kbs:  measured_bw,
                 exit_policy_summary: p.exit_policy_summary.clone(),
                 // Carried through from what the relay reports about itself.
@@ -332,6 +343,7 @@ fn median_measurement(samples: Vec<RelayMeasurement>, node_id: &str) -> RelayMea
 #[cfg(test)]
 mod tests {
     use super::*;
+    use phinet_core::directory::PeerFlags;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::collections::HashSet;
@@ -439,6 +451,34 @@ mod tests {
         let bbbb = vote.peers.iter().find(|p| p.node_id_hex == "bbbb").unwrap();
         assert_eq!(bbbb.bandwidth_kbs, 0);
         assert!(bbbb.flags & PeerFlags::RUNNING.bits() == 0);
+    }
+
+    /// The scanner keeps history between runs: a relay that appears in a
+    /// network whose other relays it has watched for ten days doesn't get
+    /// GUARD from one good scan (it used to).
+    #[tokio::test]
+    async fn one_good_scan_doesnt_make_a_new_relay_a_guard() {
+        let path = history_path();
+        let mut h = flags::HistoryStore::default();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        for i in 0..=240u64 {
+            for id in ["aaaa", "bbbb", "cccc"] { h.observe(id, true, now - (240 - i) * 3600); }
+        }
+        h.save(&path).unwrap();
+
+        let mut obs = HashMap::new();
+        for id in ["aaaa", "bbbb", "cccc", "newr"] { obs.insert(id.to_string(), 3000); }
+        let scanner = Scanner::new(Box::new(MockTransport {
+            observations: obs, unreachable: HashSet::new(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }), ScanConfig { passes: 1, ..Default::default() });
+        let relays = vec![peer("aaaa"), peer("bbbb"), peer("cccc"), peer("newr")];
+        let vote = scanner.run(&relays, &DirectoryAuthority::generate("phinet-test")).await;
+        let f = |id: &str| vote.peers.iter().find(|p| p.node_id_hex == id).unwrap().flags;
+        assert!(f("aaaa") & PeerFlags::GUARD.bits() != 0);
+        assert!(f("newr") & PeerFlags::GUARD.bits() == 0, "first scan must not grant GUARD");
+        assert!(f("newr") & PeerFlags::RUNNING.bits() != 0);
+        assert!(flags::HistoryStore::load(&path).relays.contains_key("newr"), "history saved");
     }
 
     #[tokio::test]
