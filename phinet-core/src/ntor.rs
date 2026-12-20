@@ -10,10 +10,10 @@
 //! operation runs one ntor handshake between the client and the new hop,
 //! with the client's message wrapped in an already-established layer.
 //!
-//! Hybrid post-quantum: when ntor is used inside PHINET circuits, the
-//! ntor shared secret is combined with the ML-KEM-1024 shared secret
-//! from the connection-level hybrid handshake, so breaking either the
-//! DH layer OR the lattice layer is not enough.
+//! Not post-quantum: this is classical X25519 ntor, as in Tor. The
+//! ML-KEM-1024 helpers in `crypto.rs` aren't used by the link handshake or
+//! by circuits yet, so a future quantum adversary who recorded traffic
+//! could recover circuit keys.
 
 use crate::{Error, Result};
 use hkdf::Hkdf;

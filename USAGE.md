@@ -357,7 +357,7 @@ They are **never indexed** anywhere. Share them out-of-band — the inability to
 | Node identity | Ed25519 identity key; node id = SHA-256("phinet-node-id-v3" ‖ key). Each side signs the link handshake transcript with it, and relay descriptors are self-certifying |
 | Admission cert | ΦNET v2 cert: n=2p, J-first construction, Miller-Rabin 40-witness. Its PoW is bound to the identity key |
 | Peer admission | Argon2id PoW — memory-hard, scales with cert bit size |
-| Key exchange | Hybrid X25519 + ML-KEM-1024 (post-quantum) |
+| Key exchange | X25519 (links and ntor circuits). Not post-quantum: ML-KEM-1024 code exists but isn't wired in yet |
 | Session encryption | ChaCha20-Poly1305, per-direction AtomicU64 nonce counter |
 | Onion routing | 3 hops (5 in --high-security), fixed 512-byte cells |
 | Anti-tagging | AAD = "host:port" at each layer |
@@ -373,9 +373,8 @@ They are **never indexed** anywhere. Share them out-of-band — the inability to
 
 - **Board posts are in-memory only** — lost on daemon restart. Persistent storage planned.
 - **BoardFetch** (pull history from peers) is implemented in the wire protocol but no client uses it yet; you only see posts that arrive while your node is running.
-- **Rendezvous protocol** is stubbed — only local-store serving works end-to-end right now. Full Tor-style intro/rendezvous (where the HS and client build separate circuits to a third relay) is the next major piece.
 - **Browser proxy** serves local `.phinet` sites correctly; remote HS fetching goes through the daemon control socket, which returns a 503 if the intro point isn't reachable yet.
-- **ML-KEM** in the handshake is negotiated (empty string = X25519 only) but the full post-quantum upgrade path is implemented and passes the roundtrip test.
+- **ML-KEM** isn't used: links and circuits are classical X25519. The hybrid KEM helpers in `crypto.rs` pass their own tests but nothing calls them yet.
 
 ---
 
