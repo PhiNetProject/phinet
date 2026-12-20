@@ -1,7 +1,7 @@
 // phinet-core/src/dht.rs
 //! Kademlia-style DHT — 256-bit XOR metric, 256 k-buckets, K=8.
 
-use crate::wire::HsDescriptor;
+use crate::wire::SealedHsDescriptor;
 use crate::cert::WireCert;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -194,15 +194,17 @@ impl DhtStore {
             .retain(|_, e| e.stored.elapsed() < DHT_VALUE_TTL);
     }
 
-    pub fn put_hs(&self, desc: &HsDescriptor) {
+    /// Store a sealed descriptor under its blinded key.
+    pub fn put_hs(&self, desc: &SealedHsDescriptor) {
         self.put(
-            format!("hs:{}", desc.hs_id),
+            format!("hs:{}", desc.blinded_pub),
             serde_json::to_value(desc).unwrap_or_default(),
         );
     }
 
-    pub fn get_hs(&self, hs_id: &str) -> Option<HsDescriptor> {
-        self.get(&format!("hs:{}", hs_id))
+    /// Look up a sealed descriptor by blinded key (hex).
+    pub fn get_hs(&self, blinded_pub: &str) -> Option<SealedHsDescriptor> {
+        self.get(&format!("hs:{}", blinded_pub))
             .and_then(|v| serde_json::from_value(v).ok())
     }
 }
@@ -290,21 +292,11 @@ mod tests {
     #[test]
     fn dht_hs_roundtrip() {
         let s = DhtStore::new();
-        let d = HsDescriptor {
-            hs_id: "ab12345678901234abcd".into(),
-            name: "test".into(),
-            intro_pub: "deadbeef".into(),
-            intro_host: Some("1.2.3.4".into()),
-            intro_port: Some(8080),
-            intro_node_id: String::new(),
-            identity_pub: String::new(),
-            epoch: 0,
-            sig: String::new(),
-            blinded_pub: String::new(),
-            client_auth: None,
+        let d = SealedHsDescriptor {
+            blinded_pub: "ab".repeat(32), epoch: 7,
+            body: "00".into(), sig: "11".into(),
         };
         s.put_hs(&d);
-        let got = s.get_hs("ab12345678901234abcd").unwrap();
-        assert_eq!(got.name, "test");
+        assert_eq!(s.get_hs(&"ab".repeat(32)), Some(d));
     }
 }

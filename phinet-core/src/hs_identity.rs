@@ -400,7 +400,7 @@ pub fn derive_blinded_pub_v2(
 /// nonces. Without this step, the same prefix would be reused under
 /// different blinded keys — not a direct break, but a subtle
 /// linkability surface.
-fn sign_blinded_v2(
+pub(crate) fn sign_blinded_v2(
     seed: &[u8; 32],
     identity_pub: &[u8; 32],
     epoch: u64,

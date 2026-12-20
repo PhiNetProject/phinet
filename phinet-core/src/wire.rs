@@ -470,22 +470,43 @@ pub struct HsDescriptor {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HsRegister {
-    pub descriptor: HsDescriptor,
+    pub descriptor: SealedHsDescriptor,
+}
+
+/// A descriptor as directories see it (rend-spec-v3 §2.4-2.5): indexed
+/// and signed by the service's blinded key for `epoch`, with the
+/// descriptor itself encrypted under a key derived from the service's
+/// identity key. A directory can check the signature and store it, but
+/// can't read it or tell which service it belongs to. See `hs_desc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedHsDescriptor {
+    /// Hex, 32 bytes: the blinded public key, the lookup index.
+    pub blinded_pub: String,
+    pub epoch:       u64,
+    /// Hex: 12-byte nonce ‖ ChaCha20-Poly1305 ciphertext of the
+    /// JSON-encoded inner `HsDescriptor`.
+    pub body:        String,
+    /// Hex, 64 bytes: Ed25519 signature by the blinded key.
+    pub sig:         String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HsLookup {
     pub req_id:           String,
-    pub hs_id:            String,
+    /// Hex blinded key of the descriptor wanted. Directories never learn
+    /// the address.
+    pub blinded_pub:      String,
     pub puzzle_solution:  Option<IntroPuzzleSolution>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HsFound {
-    pub req_id:     String,
-    pub hs_id:      String,
-    pub descriptor: Option<HsDescriptor>,
-    pub puzzle:     Option<IntroPuzzle>,
+    pub req_id:      String,
+    pub blinded_pub: String,
+    pub descriptor:  Option<SealedHsDescriptor>,
+    /// Always `None` now: answering with a puzzle told the asker that
+    /// this directory was the service itself.
+    pub puzzle:      Option<IntroPuzzle>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

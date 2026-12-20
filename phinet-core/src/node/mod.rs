@@ -457,7 +457,7 @@ pub struct PhiNode {
     /// client must ask the network before it can rendezvous.
     hs_lookup_waiters: ARwLock<HashMap<
         String,
-        tokio::sync::oneshot::Sender<Option<crate::wire::HsDescriptor>>,
+        tokio::sync::oneshot::Sender<Option<crate::wire::SealedHsDescriptor>>,
     >>,
 
     /// Client-side collectors for end-to-end HS responses. Keyed by the
@@ -1458,7 +1458,7 @@ mod handshake_tests {
 
         // Publish it into the client's DHT (in production this arrives
         // via HsRegister gossip; here we inject directly for determinism).
-        client.dht.put_hs(&desc);
+        client.dht.put_hs(&crate::hs_desc::seal(&svc.identity, &desc).unwrap());
 
         // Client resolves + fetches "/".
         let consensus = consensus_of(&relays);
@@ -1515,12 +1515,15 @@ mod handshake_tests {
         // Republishing keeps the same relay while its circuit is alive, and
         // still never names the service.
         hs.republish_all_hs_once().await;
-        let stored = hs.dht.get_hs(&hs_id).expect("republish stores the descriptor");
+        let pk = crate::hs_identity::parse_hs_id(&hs_id).unwrap();
+        let key = crate::hs_desc::index(&pk, crate::hs_identity::current_epoch()).unwrap();
+        let stored = hs.dht.get_hs(&key).expect("republish stores the descriptor");
+        let stored = crate::hs_desc::open(&stored, &pk).unwrap();
         assert_eq!(stored.intro_node_id, desc.intro_node_id);
 
         let signed = crate::hs_identity::sign_descriptor(
             &svc.identity, desc, crate::hs_identity::current_epoch());
-        client.dht.put_hs(&signed);
+        client.dht.put_hs(&crate::hs_desc::seal(&svc.identity, &signed).unwrap());
         let resp = Arc::clone(&client)
             .hs_fetch(&signed, &[], &consensus, "/")
             .await
@@ -1589,6 +1592,46 @@ mod handshake_tests {
         let c = me.circuit_consensus().await.expect("testnet may use its peers");
         assert_eq!(c.peers.len(), 4, "its three peers and itself");
         assert!(c.signatures.is_empty());
+    }
+
+    /// A directory holding a service's descriptor can't tell which service
+    /// it is or read where it introduces; a client that knows the address
+    /// finds and opens it through that directory.
+    #[tokio::test]
+    async fn directories_hold_descriptors_they_cannot_read_or_attribute() {
+        let hs = node(7730);
+        let dir = node(7731);
+        let client = node(7732);
+        link(&hs, &dir).await;
+        link(&client, &dir).await;
+
+        let svc = hs.register_hs("sealed").await;
+        let mut desc = svc.descriptor(Some("203.0.113.40"), Some(7740));
+        desc.intro_pub = hex::encode([0x42u8; 32]);
+        desc.intro_node_id = hex::encode([0x24u8; 32]);
+        hs.broadcast_hs(desc, &svc.identity).await;
+
+        let mut stored = None;
+        for _ in 0..50 {
+            if let Some(k) = dir.dht.keys().into_iter().find(|k| k.starts_with("hs:")) {
+                stored = dir.dht.get_hs(&k[3..]);
+                if stored.is_some() { break; }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let stored = stored.expect("directory stores the descriptor");
+        let held = serde_json::to_string(&stored).unwrap();
+        let pk = svc.identity.public_key();
+        for leak in [svc.hs_id.clone(), hex::encode(pk), "203.0.113.40".to_string(),
+                     hex::encode([0x24u8; 32]), "sealed".to_string()] {
+            assert!(!held.contains(&leak), "directory can read or attribute: {leak}");
+        }
+
+        let got = client.lookup_hs_descriptor(&svc.hs_id).await
+            .expect("client with the address resolves it via the directory");
+        assert_eq!(got.intro_node_id, hex::encode([0x24u8; 32]));
+        assert_eq!(got.intro_host.as_deref(), Some("203.0.113.40"));
+        assert!(client.lookup_hs_descriptor("not-an-address").await.is_none());
     }
 
     /// The testnet consensus lists this node with its own link key, as a
@@ -1839,7 +1882,7 @@ mod handshake_tests {
         desc.intro_node_id = hex::encode(hs.node_id());
         let desc = crate::hs_identity::sign_descriptor(
             &svc.identity, desc, crate::hs_identity::current_epoch());
-        client.dht.put_hs(&desc);
+        client.dht.put_hs(&crate::hs_desc::seal(&svc.identity, &desc).unwrap());
 
         let consensus = consensus_of(&relays);
         *hs.hs_consensus.write().await = Some(consensus.clone());
@@ -1949,7 +1992,7 @@ mod handshake_tests {
         desc.intro_node_id = hex::encode(hs.node_id());
         let desc = crate::hs_identity::sign_descriptor(
             &svc.identity, desc, crate::hs_identity::current_epoch());
-        client.dht.put_hs(&desc);
+        client.dht.put_hs(&crate::hs_desc::seal(&svc.identity, &desc).unwrap());
         let consensus = consensus_of(&relays);
         *hs.hs_consensus.write().await = Some(consensus.clone());
         (client, hs, desc, consensus)

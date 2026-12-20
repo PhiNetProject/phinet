@@ -894,11 +894,11 @@ impl PhiNode {
                 // Descriptors without signatures (identity_pub or sig
                 // fields empty) are rejected — v1 of the network
                 // requires signed descriptors.
-                if let Err(e) = crate::hs_identity::verify_descriptor(&r.descriptor) {
+                if let Err(e) = crate::hs_desc::verify_sealed(&r.descriptor) {
                     self.hs_rx.fetch_add(1, Ordering::Relaxed);
                     self.hs_rx_verify_fail.fetch_add(1, Ordering::Relaxed);
-                    debug!("hs register: reject unsigned/invalid descriptor for {}: {}",
-                           r.descriptor.hs_id, e);
+                    debug!("hs register: reject invalid descriptor at {}: {}",
+                           &r.descriptor.blinded_pub[..12.min(r.descriptor.blinded_pub.len())], e);
                     return;
                 }
                 self.hs_rx.fetch_add(1, Ordering::Relaxed);
@@ -935,7 +935,7 @@ impl PhiNode {
                 // node to re-broadcast to all peers, who re-broadcast again — an
                 // exponential flood every cycle. New or changed => propagate;
                 // identical refresh => store (to reset TTL) but stay quiet.
-                let is_new_or_changed = match self.dht.get_hs(&r.descriptor.hs_id) {
+                let is_new_or_changed = match self.dht.get_hs(&r.descriptor.blinded_pub) {
                     Some(existing) => existing.sig != r.descriptor.sig
                         || existing.epoch != r.descriptor.epoch,
                     None => true,

@@ -573,7 +573,13 @@ impl PhiNode {
 
         let epoch = crate::hs_identity::current_epoch();
         let signed = crate::hs_identity::sign_descriptor(identity, descriptor, epoch);
-        self.dht.put_hs(&signed);
+        // Directories get the sealed form only: indexed by the blinded key,
+        // readable only with the address.
+        let sealed = match crate::hs_desc::seal(identity, &signed) {
+            Ok(s) => s,
+            Err(e) => { warn!("hs publish: sealing failed: {e}"); return; }
+        };
+        self.dht.put_hs(&sealed);
 
         // Publish to the relays the ring makes responsible, not to everyone.
         // Handing every relay every descriptor is O(network) per republish,
@@ -618,7 +624,7 @@ impl PhiNode {
               &hs_id[..12.min(hs_id.len())], targets.len());
         for p in targets {
             let _ = p.send_msg(&Message::HsRegister(crate::wire::HsRegister {
-                descriptor: signed.clone(),
+                descriptor: sealed.clone(),
             })).await;
         }
     }

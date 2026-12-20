@@ -21,6 +21,7 @@ pub mod circuit_sched;
 pub mod circuit_timing;
 pub mod rendezvous;
 pub mod hs_identity;
+pub mod hs_desc;
 pub mod hs_blind;
 pub mod hsdir_ring;
 pub mod guard_sample;
