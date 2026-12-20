@@ -1,6 +1,8 @@
 // phinet-daemon/src/main.rs
 //! ΦNET Daemon — network node + JSON control socket on 127.0.0.1:7799
 
+mod streams;
+
 use anyhow::{Context, Result};
 use phinet_core::{
     cert::{CertBits, PhiCert, WireCert},
@@ -1753,10 +1755,25 @@ async fn main() -> Result<()> {
     let mut bridge_transport: Option<String> = None;
     let mut bridge_bind:      Option<String> = None;
     let mut bridge_options:   Option<String> = None;
+    // Hidden-service streams: local SOCKS5 proxy, and port forwards.
+    let mut socks_port:  Option<u16> = None;
+    let mut hs_forwards: Vec<(u16, std::net::SocketAddr)> = Vec::new();
     let mut i             = 1usize;
 
     while i < args.len() {
         match args[i].as_str() {
+            "--socks-port" => {
+                socks_port = args.get(i+1).and_then(|s| s.parse().ok());
+                if socks_port.is_none() { anyhow::bail!("Usage: --socks-port <port>  (SOCKS5 on 127.0.0.1)"); }
+                i += 1;
+            }
+            "--hs-forward" => {
+                match args.get(i+1).and_then(|s| streams::parse_forward(s)) {
+                    Some(f) => hs_forwards.push(f),
+                    None => anyhow::bail!("Usage: --hs-forward <virtual-port>=<host>:<port>  e.g. 37372=127.0.0.1:37380"),
+                }
+                i += 1;
+            }
             "--port"            => { port     = args.get(i+1).and_then(|s| s.parse().ok()).unwrap_or(7700); i += 1; }
             "--host"            => { host     = args.get(i+1).cloned().unwrap_or_else(|| "0.0.0.0".into()); i += 1; }
             "--ctl-port"        => { ctl_port = args.get(i+1).and_then(|s| s.parse().ok()).unwrap_or(7799); i += 1; }
@@ -2083,6 +2100,21 @@ async fn main() -> Result<()> {
             warn!("Control: {}", e);
         }
     });
+
+    // Hidden-service streams for local applications.
+    if let Some(sp) = socks_port {
+        let n = Arc::clone(&node);
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], sp));
+        tokio::spawn(async move {
+            if let Err(e) = streams::run_socks(n, addr).await {
+                warn!("SOCKS5 on {addr}: {e}");
+            }
+        });
+    }
+    for (vport, target) in hs_forwards.clone() {
+        let n = Arc::clone(&node);
+        tokio::spawn(streams::run_forward(n, vport, target));
+    }
 
     // Startup re-registration of hosted hidden services.
     //

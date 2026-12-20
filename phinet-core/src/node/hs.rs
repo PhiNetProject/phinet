@@ -230,6 +230,28 @@ impl PhiNode {
         consensus: &crate::directory::ConsensusDocument,
         path: &str,
     ) -> Result<HsFetchResponse> {
+        let rp_cid = Arc::clone(&self).hs_rendezvous(descriptor, client_secrets, consensus).await?;
+        // ── 8. Send request + collect the e2e response ────────
+        Arc::clone(&self).hs_fetch_request(rp_cid, path).await
+            .map_err(|e| {
+                // Best-effort teardown on request failure.
+                let n = Arc::clone(&self);
+                tokio::spawn(async move { let _ = n.destroy_circuit(rp_cid).await; });
+                e
+            })
+    }
+
+    /// Steps 1–7 of a client connection to a hidden service: resolve the
+    /// descriptor, build RP and intro circuits, introduce, and wait for
+    /// RENDEZVOUS2. On success the returned RP circuit has end-to-end keys
+    /// installed and is ready for application data (`hs_fetch` sends one
+    /// GET over it; `hs_connect` opens a long-lived stream).
+    pub async fn hs_rendezvous(
+        self: Arc<Self>,
+        descriptor: &crate::wire::HsDescriptor,
+        client_secrets: &[x25519_dalek::StaticSecret],
+        consensus: &crate::directory::ConsensusDocument,
+    ) -> Result<crate::circuit::CircuitId> {
         use crate::path_select::{select_path, SelectedPath};
 
         // ── 1. Resolve descriptor → intro point ───────────────────────
@@ -420,15 +442,8 @@ impl PhiNode {
         match time::timeout(RENDEZVOUS_TIMEOUT, ready).await {
             Ok(Ok(Ok(()))) => {
                 // e2e keys installed on rp_cid by handle_rendezvous2.
-                info!("hs_fetch: rendezvous complete, circuit {:?} ready", rp_cid);
-                // ── 8. Send request + collect the e2e response ────────
-                Arc::clone(&self).hs_fetch_request(rp_cid, path).await
-                    .map_err(|e| {
-                        // Best-effort teardown on request failure.
-                        let n = Arc::clone(&self);
-                        tokio::spawn(async move { let _ = n.destroy_circuit(rp_cid).await; });
-                        e
-                    })
+                info!("hs_rendezvous: complete, circuit {:?} ready", rp_cid);
+                Ok(rp_cid)
             }
             Ok(Ok(Err(e))) => {
                 // handle_rendezvous2 already tore down rp_cid on the

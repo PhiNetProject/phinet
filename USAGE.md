@@ -363,3 +363,47 @@ They are **never indexed** anywhere. Share them out-of-band — the inability to
 - **Rendezvous protocol** is stubbed — only local-store serving works end-to-end right now. Full Tor-style intro/rendezvous (where the HS and client build separate circuits to a third relay) is the next major piece.
 - **Browser proxy** serves local `.phinet` sites correctly; remote HS fetching goes through the daemon control socket, which returns a 503 if the intro point isn't reachable yet.
 - **ML-KEM** in the handshake is negotiated (empty string = X25519 only) but the full post-quantum upgrade path is implemented and passes the roundtrip test.
+
+---
+
+## Streams to hidden services (SOCKS5 and port forwarding)
+
+Besides serving pages, a hidden service can accept long-lived, two-way
+connections, which lets any TCP protocol run over ΦNET (Φ-Coin uses this
+for its peer-to-peer network). This works like Tor's SOCKS port and
+`HiddenServicePort`.
+
+**Service side.** Forward a *virtual port* of your hidden service to a local
+TCP service, and register the service as usual:
+
+```bash
+phinet-daemon --port 7700 --hs-forward 37372=127.0.0.1:37380
+phi new "myservice"          # or {"cmd":"hs_register","name":"myservice"}
+# → hs_id, e.g. 5e2cf5e96b41cc57…dc8516
+```
+
+Streams opened to `<hs_id>.phinet:37372` are now connected to
+`127.0.0.1:37380`. A stream to a virtual port with no `--hs-forward` is
+refused. Repeat `--hs-forward` for several ports.
+
+**Client side.** Run a local SOCKS5 proxy and point applications at it:
+
+```bash
+phinet-daemon --port 7700 --socks-port 9150
+curl --socks5-hostname 127.0.0.1:9150 http://<hs_id>.phinet:37372/
+```
+
+The proxy listens on 127.0.0.1 only and accepts only `CONNECT` to
+`<hs_id>.phinet:<port>` (64-hex ids, or legacy 40-hex). Raw IP addresses and
+other names are refused, so a misconfigured application cannot leak a
+clearnet connection through it. SOCKS reply codes: 0 connected, 2 not a
+.phinet name, 4 hidden service not found, 5 refused (no listener on that
+port), 1 other failure (circuits could not be built after 4 attempts).
+
+Library API (`phinet_core::node::hs_stream`): `listen_hs_streams(port)`,
+`hs_connect(descriptor, secrets, consensus, port)`, and `HsStream` with
+`send`, `recv`, `split`, `close`.
+
+Limits: end-to-end cells are not flow-controlled (as for page fetches), so
+a fast sender is not slowed by a slow receiver; streams suit low-volume
+protocols. A node hosting several services shares one set of virtual ports.
