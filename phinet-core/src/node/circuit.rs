@@ -1292,8 +1292,6 @@ impl PhiNode {
 
         let intent = HsRendezvousIntent {
             rp_node_id: plain.rp_node_id,
-            rp_host:    plain.rp_host,
-            rp_port:    plain.rp_port,
             cookie:     plain.cookie,
             server_y:   y_pub,
             auth,
@@ -1307,6 +1305,46 @@ impl PhiNode {
             return;
         }
         q.push_back(intent);
+    }
+
+    /// Path for a service-side rendezvous circuit: two hops drawn from the
+    /// consensus (neither this node nor the RP), then the RP.
+    ///
+    /// The RP's address and ntor key come from the signed consensus, not
+    /// from the client's INTRODUCE2 or the peer table: an RP that isn't a
+    /// listed relay is refused, so a client can't point the service at an
+    /// arbitrary host.
+    pub(super) async fn hs_rendezvous_path(
+        &self,
+        rp_node_id: &[u8; 32],
+    ) -> Result<Vec<crate::circuit::LinkSpec>> {
+        let consensus = match self.cached_consensus.read().await.clone() {
+            Some(c) => c,
+            None => self.hs_consensus.read().await.clone().ok_or_else(|| Error::Handshake(
+                "no consensus to build a rendezvous path from".into()))?,
+        };
+        let rp_hex = hex::encode(rp_node_id);
+        let rp = consensus.peers.iter().find(|p| p.node_id_hex == rp_hex)
+            .ok_or_else(|| Error::Handshake(format!(
+                "rendezvous point {}… is not a consensus relay", &rp_hex[..12])))?;
+        let rp_key: [u8; 32] = hex::decode(&rp.static_pub_hex).ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| Error::Handshake("rendezvous point has a malformed key".into()))?;
+        let rp_spec = crate::circuit::LinkSpec {
+            host: rp.host.clone(), port: rp.port, node_id: *rp_node_id, static_pub: rp_key,
+        };
+        let excluded = [hex::encode(self.node_id()), rp_hex];
+        let path = {
+            let mut rng = OsRng;
+            crate::path_select::select_path(&mut rng, &consensus, &excluded, None)
+                .map_err(|crate::path_select::PathError::InsufficientRelays(s)|
+                    Error::Handshake(format!("rendezvous path: {s}")))?
+        };
+        let mut specs = path.to_link_specs()
+            .map_err(|e| Error::Handshake(format!("rendezvous path: {e:?}")))?;
+        specs.truncate(2);
+        specs.push(rp_spec);
+        Ok(specs)
     }
 
     /// Background loop: drain the HS pending-rendezvous queue. For
@@ -1333,70 +1371,28 @@ impl PhiNode {
                 continue;
             };
 
-            let rp_connected = self.peers.read().await
-                .contains_key(&intent.rp_node_id);
-            if !rp_connected {
-                // Try to open a connection to the RP. In production this
-                // would go through a circuit; here we need a direct
-                // control-plane link so we can originate a 1-hop circuit.
-                let node = Arc::clone(&self);
-                let host = intent.rp_host.clone();
-                let port = intent.rp_port;
-                if let Err(e) = node.connect(&host, port).await {
-                    debug!("hs drain: connect RP {}:{}: {}", host, port, e);
-                    time::sleep(Duration::from_millis(500)).await;
+            // A full service-side circuit (guard, layer-2 vanguard, RP), as
+            // for intro circuits. The RP is the client's choice, so the
+            // service must never dial it directly or reach it in one hop:
+            // either would hand any client that runs its own RP the
+            // service's address.
+            let rp_path = match self.hs_rendezvous_path(&intent.rp_node_id).await {
+                Ok(p) => p,
+                Err(e) => {
+                    debug!("hs drain: rendezvous path: {}", e);
                     continue;
                 }
-                // Wait a beat for handshake to complete
-                time::sleep(Duration::from_millis(500)).await;
-                if !self.peers.read().await.contains_key(&intent.rp_node_id) {
-                    debug!("hs drain: RP connection didn't register");
-                    continue;
-                }
-            }
-
-            // Build a 1-hop circuit to the RP. (3-hop path selection
-            // via consensus is future work.) We need the RP's x25519
-            // static public key to form the ntor handshake; look it
-            // up in the peer table.
-            let rp_static_pub: [u8; 32] = {
-                let peers = self.peers.read().await;
-                let Some(peer) = peers.get(&intent.rp_node_id) else {
-                    debug!("hs drain: RP peer vanished");
-                    continue;
-                };
-                match hex::decode(&peer.info.static_pub)
-                    .ok()
-                    .and_then(|v| v.try_into().ok())
-                {
-                    Some(b) => b,
-                    None => {
-                        debug!("hs drain: RP static_pub invalid");
-                        continue;
-                    }
-                }
-            };
-            let rp_link = crate::circuit::LinkSpec {
-                host:       intent.rp_host.clone(),
-                port:       intent.rp_port,
-                node_id:    intent.rp_node_id,
-                static_pub: rp_static_pub,
             };
             let node = Arc::clone(&self);
-            // HS-side rendezvous circuit. We use `build_hs_circuit`
-            // even though it's currently a 1-hop circuit (HS → RP) —
-            // for 1-hop paths the function falls through to regular
-            // `build_circuit`, but if the design ever evolves to
-            // include intermediate hops between HS and RP (e.g. for
-            // additional anonymity), vanguards will kick in
-            // automatically. Padding scheduler is also installed on
-            // every HS-side circuit at the operator-configured rate
-            // (or NoPadding if not configured).
+            // HS-side rendezvous circuit; `build_hs_circuit` puts a
+            // layer-2 vanguard at hop 2. Padding scheduler is also
+            // installed on every HS-side circuit at the operator-configured
+            // rate (or NoPadding if not configured).
             let scheduler: Arc<dyn crate::padding::PaddingScheduler> =
                 self.hs_padding_scheduler.read().await.clone()
                     .unwrap_or_else(|| Arc::new(crate::padding::NoPadding));
             let rp_cid = match Arc::clone(&node)
-                .build_hs_circuit(vec![rp_link]).await
+                .build_hs_circuit(rp_path).await
             {
                 Ok(c) => {
                     // Install the padding scheduler now that the

@@ -769,6 +769,9 @@ impl PhiNode {
         hs: &Arc<crate::hidden_service::HiddenService>,
         consensus: Option<&crate::directory::ConsensusDocument>,
     ) -> Result<crate::wire::HsDescriptor> {
+        if let Some(c) = consensus {
+            *self.hs_consensus.write().await = Some(c.clone());
+        }
         let current = hs.intro_point.read().await.clone();
         let alive = match &current {
             Some(ip) => self.circuits.read().await.origins.contains_key(&ip.cid),

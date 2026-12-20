@@ -305,8 +305,6 @@ impl PeerConn {
 /// RENDEZVOUS1 through it.
 struct HsRendezvousIntent {
     rp_node_id: [u8; 32],
-    rp_host:    String,
-    rp_port:    u16,
     cookie:     [u8; 20],
     server_y:   [u8; 32],
     auth:       [u8; crate::rendezvous::HS_AUTH_LEN],
@@ -439,6 +437,11 @@ pub struct PhiNode {
         crate::circuit::CircuitId,
         tokio::sync::oneshot::Sender<Result<()>>,
     >>,
+
+    /// The consensus this node last published a hidden service against.
+    /// Service-side circuits (intro and rendezvous) are built from the
+    /// cached signed consensus when there is one, else from this.
+    pub(crate) hs_consensus: ARwLock<Option<crate::directory::ConsensusDocument>>,
 
     /// Service-side waiters for INTRO_ESTABLISHED, keyed by the intro
     /// circuit. Publishing waits on this so a descriptor never names an
@@ -671,6 +674,7 @@ impl PhiNode {
             hs_pending_rendezvous: ARwLock::new(std::collections::VecDeque::new()),
             rendezvous_waiters:    ARwLock::new(HashMap::new()),
             intro_waiters:         ARwLock::new(HashMap::new()),
+            hs_consensus:          ARwLock::new(None),
             hs_lookup_waiters:     ARwLock::new(HashMap::new()),
             hs_response_collectors: ARwLock::new(HashMap::new()),
             hs_streams:            ARwLock::new(HashMap::new()),
@@ -1690,6 +1694,7 @@ mod handshake_tests {
 
         // Client resolves + fetches "/".
         let consensus = consensus_of(&relays);
+        *hs.hs_consensus.write().await = Some(consensus.clone());
         let resp = Arc::clone(&client)
             .hs_fetch(&desc, &[], &consensus, "/")
             .await
@@ -1756,6 +1761,47 @@ mod handshake_tests {
         assert_eq!(resp.body, b"via an intro relay");
     }
 
+    /// The service reaches the client's rendezvous point through a full
+    /// circuit, never directly or in one hop: the RP is the client's choice,
+    /// so a client running its own RP would otherwise learn the service's
+    /// address. And an RP that isn't a consensus relay is refused outright.
+    #[tokio::test]
+    async fn service_reaches_rendezvous_over_three_hops() {
+        let client = node(7620);
+        let hs     = node(7621);
+        let relays: Vec<Arc<PhiNode>> = (0..6).map(|i| node(7630 + i)).collect();
+        let mut all = vec![Arc::clone(&client), Arc::clone(&hs)];
+        all.extend(relays.iter().cloned());
+        full_mesh(&all).await;
+        {
+            let n = Arc::clone(&hs);
+            tokio::spawn(async move { n.hs_rendezvous_drain_loop().await });
+        }
+        let svc = hs.register_hs("rpsite").await;
+        hs.store.create_service(&svc.hs_id, "rpsite", "00").await.unwrap();
+        hs.store.put_file(&svc.hs_id, "/index.html", b"three hops").await.unwrap();
+        let consensus = consensus_of(&relays);
+        let desc = hs.publish_hs(&svc, Some(&consensus)).await.expect("publish");
+        let signed = crate::hs_identity::sign_descriptor(
+            &svc.identity, desc, crate::hs_identity::current_epoch());
+
+        let resp = Arc::clone(&client).hs_fetch(&signed, &[], &consensus, "/").await
+            .expect("fetch");
+        assert_eq!(resp.body, b"three hops");
+
+        let mgr = hs.circuits.read().await;
+        let rend: Vec<usize> = mgr.origins.values()
+            .filter(|c| c.e2e.is_some()).map(|c| c.hops.len()).collect();
+        assert!(!rend.is_empty(), "the service should hold a rendezvous circuit");
+        assert!(rend.iter().all(|&n| n == 3),
+            "service-side rendezvous circuits must be 3 hops, got {rend:?}");
+        drop(mgr);
+
+        let err = hs.hs_rendezvous_path(&[0xee; 32]).await
+            .expect_err("an RP outside the consensus must be refused");
+        assert!(err.to_string().contains("not a consensus relay"), "{err}");
+    }
+
     /// A response larger than a single relay cell (RELAY_DATA_MAX = 496
     /// bytes) must be chunked by the HS and reassembled by the client.
     /// We serve a body well over that limit and check every byte comes
@@ -1791,6 +1837,7 @@ mod handshake_tests {
         client.dht.put_hs(&desc);
 
         let consensus = consensus_of(&relays);
+        *hs.hs_consensus.write().await = Some(consensus.clone());
         let resp = match Arc::clone(&client)
             .hs_fetch(&desc, &[], &consensus, "/big.bin")
             .await {
@@ -1899,7 +1946,9 @@ mod handshake_tests {
         let desc = crate::hs_identity::sign_descriptor(
             &svc.identity, desc, crate::hs_identity::current_epoch());
         client.dht.put_hs(&desc);
-        (client, hs, desc, consensus_of(&relays))
+        let consensus = consensus_of(&relays);
+        *hs.hs_consensus.write().await = Some(consensus.clone());
+        (client, hs, desc, consensus)
     }
 
     /// Retries a rendezvous the way the daemon does: a random path draw on a

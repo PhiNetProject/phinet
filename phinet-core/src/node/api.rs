@@ -825,7 +825,12 @@ impl PhiNode {
         // have one, use it. If not, populate the vanguard set with
         // hop 2 (the originally-selected relay) so next time we have
         // a vanguard to pick from.
-        if let Some(vg) = self.vanguards.pick_layer2() {
+        // A vanguard that is already another hop on this path would make a
+        // relay extend to itself; build the candidate path unchanged instead.
+        let pick = self.vanguards.pick_layer2().filter(|vg| {
+            !path.iter().enumerate().any(|(i, h)| i != 1 && hex::encode(h.node_id) == vg.node_id_hex)
+        });
+        if let Some(vg) = pick {
             // Convert vanguard entry into LinkSpec
             let vg_node_id: [u8; 32] = match hex::decode(&vg.node_id_hex)
                 .ok().and_then(|v| v.try_into().ok())
