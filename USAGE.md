@@ -338,11 +338,13 @@ echo '{"cmd":"peers"}' | nc 127.0.0.1 7799
         ...
 ```
 
-HS addresses are derived as:
+HS addresses are the service's Ed25519 identity key with a checksum and version, as Tor v3 onion addresses:
 
 ```
-hs_id = hex( BLAKE2b-256( J_bytes || nonce || name )[..20] )
+address = base32( identity_pub ‖ SHA3-256(".phinet checksum" ‖ identity_pub ‖ 0x03)[..2] ‖ 0x03 )   # 56 chars
 ```
+
+A mistyped address fails its checksum locally instead of being looked up.
 
 They are **never indexed** anywhere. Share them out-of-band — the inability to enumerate addresses is a privacy guarantee.
 

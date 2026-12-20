@@ -66,10 +66,16 @@ use std::path::Path;
 /// Seconds per epoch. 86_400 = 1 day.
 pub const EPOCH_SECS: u64 = 86_400;
 
-/// The 8-byte prefix used to derive `hs_id` from the Ed25519 identity
-/// public key. Domain-separates the identity hash from any other
-/// key-derived hashes in the protocol.
-const HS_ID_TAG: &[u8] = b"phi-hs-v1:";
+/// Version byte carried in every `.phinet` address.
+pub const HS_ADDR_VERSION: u8 = 3;
+
+/// Domain separation for the address checksum (rend-spec-v3 §6 uses
+/// ".onion checksum").
+const HS_ADDR_CHECKSUM_TAG: &[u8] = b".phinet checksum";
+
+/// Length of an address without the ".phinet" suffix: base32 of
+/// 32-byte key ‖ 2-byte checksum ‖ 1-byte version.
+pub const HS_ADDR_LEN: usize = 56;
 
 /// Domain-separation tag for the legacy KDF-seed epoch blinding.
 /// Retained only so existing test vectors that hit the old code path
@@ -127,9 +133,8 @@ impl HsIdentity {
         self.signing.to_bytes()
     }
 
-    /// The `hs_id` clients use to reference this HS. Derived as
-    /// SHA-256(HS_ID_TAG || identity_pub), hex-encoded. Collision-
-    /// resistance is the full SHA-256.
+    /// The address clients use to reach this HS: the identity key
+    /// with a checksum and version, base32 (see `derive_hs_id`).
     pub fn hs_id(&self) -> String {
         derive_hs_id(&self.public_key())
     }
@@ -209,12 +214,81 @@ pub fn current_epoch() -> u64 {
         .unwrap_or(0)
 }
 
-/// Derive `hs_id` from a public key.
-pub fn derive_hs_id(identity_pub: &[u8; 32]) -> String {
-    let mut h = Sha256::new();
-    h.update(HS_ID_TAG);
+fn addr_checksum(identity_pub: &[u8; 32], version: u8) -> [u8; 2] {
+    use sha3::{Digest as _, Sha3_256};
+    let mut h = Sha3_256::new();
+    h.update(HS_ADDR_CHECKSUM_TAG);
     h.update(identity_pub);
-    hex::encode(h.finalize())
+    h.update([version]);
+    let d = h.finalize();
+    [d[0], d[1]]
+}
+
+const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+fn base32_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity((data.len() * 8).div_ceil(5));
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for &b in data {
+        buf = (buf << 8) | b as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(BASE32[((buf >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(BASE32[((buf << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+fn base32_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 5 / 8);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = BASE32.iter().position(|&a| a == c)? as u32;
+        buf = (buf << 5) | v;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    // Leftover bits must be zero padding, or two spellings would name
+    // the same key.
+    if buf != 0 { return None; }
+    Some(out)
+}
+
+/// The service's address: base32(identity_pub ‖ checksum ‖ version),
+/// 56 lowercase characters, as Tor's v3 onion addresses (rend-spec-v3
+/// §6). The key is in the address, so a client derives the blinded key
+/// and the descriptor key from the address alone.
+pub fn derive_hs_id(identity_pub: &[u8; 32]) -> String {
+    let mut raw = [0u8; 35];
+    raw[..32].copy_from_slice(identity_pub);
+    raw[32..34].copy_from_slice(&addr_checksum(identity_pub, HS_ADDR_VERSION));
+    raw[34] = HS_ADDR_VERSION;
+    base32_encode(&raw)
+}
+
+/// Parse an address (with or without ".phinet", any case) back to the
+/// service's identity key. `None` if the length, version or checksum is
+/// wrong, so a mistyped address fails here instead of on the network.
+pub fn parse_hs_id(addr: &str) -> Option<[u8; 32]> {
+    let a = addr.trim().to_ascii_lowercase();
+    let a = a.strip_suffix(".phinet").unwrap_or(&a);
+    if a.len() != HS_ADDR_LEN { return None; }
+    let raw = base32_decode(a)?;
+    if raw.len() != 35 || raw[34] != HS_ADDR_VERSION { return None; }
+    let pk: [u8; 32] = raw[..32].try_into().ok()?;
+    if raw[32..34] != addr_checksum(&pk, raw[34]) { return None; }
+    // Must be a point on the curve, or nothing could ever be blinded
+    // or verified under it.
+    curve25519_dalek::edwards::CompressedEdwardsY(pk).decompress()?;
+    Some(pk)
 }
 
 /// Compute the blind factor for (identity_pub, epoch). Both sides —
@@ -633,7 +707,7 @@ mod tests {
         let a = id.hs_id();
         let b = id.hs_id();
         assert_eq!(a, b);
-        assert_eq!(a.len(), 64);  // 32 bytes hex
+        assert_eq!(a.len(), HS_ADDR_LEN);
     }
 
     #[test]
@@ -641,6 +715,37 @@ mod tests {
         let id1 = HsIdentity::generate();
         let id2 = HsIdentity::generate();
         assert_ne!(id1.hs_id(), id2.hs_id());
+    }
+
+    #[test]
+    fn address_carries_the_key_and_round_trips() {
+        let id = HsIdentity::generate();
+        let addr = id.hs_id();
+        assert_eq!(addr.len(), HS_ADDR_LEN);
+        assert!(addr.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b)));
+        assert_eq!(parse_hs_id(&addr), Some(id.public_key()));
+        assert_eq!(parse_hs_id(&format!("{}.phinet", addr.to_uppercase())), Some(id.public_key()));
+        assert!(addr.ends_with('d'), "version 3 in the last 5 bits");
+    }
+
+    #[test]
+    fn address_rejects_typos_and_wrong_versions() {
+        let pk = HsIdentity::generate().public_key();
+        let addr = derive_hs_id(&pk);
+        for i in 0..addr.len() {
+            let mut b = addr.clone().into_bytes();
+            b[i] = if b[i] == b'a' { b'b' } else { b'a' };
+            assert_eq!(parse_hs_id(std::str::from_utf8(&b).unwrap()), None,
+                       "a change at position {i} must fail the checksum");
+        }
+        // Right checksum, other version.
+        let mut raw = [0u8; 35];
+        raw[..32].copy_from_slice(&pk);
+        raw[32..34].copy_from_slice(&addr_checksum(&pk, 2));
+        raw[34] = 2;
+        assert_eq!(parse_hs_id(&base32_encode(&raw)), None);
+        // The old 64-hex form.
+        assert_eq!(parse_hs_id(&"ab".repeat(32)), None);
     }
 
     #[test]

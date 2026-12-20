@@ -425,14 +425,12 @@ mod tests {
     fn cert() -> PhiCert { PhiCert::generate(CertBits::B256).unwrap() }
 
     #[test]
-    fn hs_id_is_64_hex() {
-        // hs_id is now derived from the HS's Ed25519 identity key:
-        // SHA-256(tag || pub) → 32 bytes → 64 hex chars. Previously
-        // this was BLAKE2b(cert ‖ nonce ‖ name)[..20] → 40 hex.
+    fn hs_id_is_a_checksummed_base32_address() {
+        // base32(identity_pub ‖ checksum ‖ version): 56 characters.
         let c  = cert();
         let hs = HiddenService::new(&c, "site");
-        assert_eq!(hs.hs_id.len(), 64);
-        assert!(hs.hs_id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(hs.hs_id.len(), 56);
+        assert!(crate::hs_identity::parse_hs_id(&hs.hs_id).is_some());
     }
 
     #[test]

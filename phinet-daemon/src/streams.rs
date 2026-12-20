@@ -29,11 +29,12 @@ pub async fn client_consensus(node: &Arc<PhiNode>) -> Result<ConsensusDocument, 
     node.circuit_consensus().await
 }
 
-/// `<hs_id>.phinet` → hs_id. Accepts the current 64-hex ids
-/// (`hs_identity::derive_hs_id`) and legacy 40-hex ids.
+/// `<address>.phinet` → the service's address, lowercased. Only
+/// addresses whose checksum and version check out (`hs_identity::parse_hs_id`).
 pub fn parse_phinet_host(host: &str) -> Option<String> {
     let id = host.strip_suffix(".phinet")?.to_ascii_lowercase();
-    ((id.len() == 64 || id.len() == 40) && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+    phinet_core::hs_identity::parse_hs_id(&id)?;
+    Some(id)
 }
 
 /// Opens a stream to `port` of hidden service `hs_id`.
@@ -236,16 +237,19 @@ mod tests {
     use super::*;
     #[test]
     fn parses_hosts_and_forwards() {
-        let id64 = "2c3b887217ccae8b6cb645aae2664bf1adfe98d1a676f11dda2ebd195c38fd4c";
-        assert_eq!(parse_phinet_host(&format!("{id64}.phinet")).as_deref(), Some(id64));
-        assert_eq!(parse_phinet_host(&format!("{}.phinet", &id64[..63])), None);
-        let id = "a3f8b2c1d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9";
-        assert_eq!(parse_phinet_host(&format!("{id}.phinet")).as_deref(), Some(id));
-        assert_eq!(parse_phinet_host(&format!("{}.phinet", id.to_uppercase())).as_deref(), Some(id));
+        let pk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]).verifying_key().to_bytes();
+        let id = phinet_core::hs_identity::derive_hs_id(&pk);
+        assert_eq!(parse_phinet_host(&format!("{id}.phinet")).as_deref(), Some(id.as_str()));
+        assert_eq!(parse_phinet_host(&format!("{}.phinet", id.to_uppercase())).as_deref(), Some(id.as_str()));
+        assert_eq!(parse_phinet_host(&format!("{}.phinet", &id[..55])), None);
         assert_eq!(parse_phinet_host("example.com"), None);
         assert_eq!(parse_phinet_host("abc.phinet"), None);
         assert_eq!(parse_phinet_host(&format!("{id}.phinet.evil.com")), None);
-        assert_eq!(parse_phinet_host(&format!("{}z.phinet", &id[..39])), None);
+        // One changed character breaks the checksum.
+        let typo = format!("{}{}", if id.starts_with('a') { "b" } else { "a" }, &id[1..]);
+        assert_eq!(parse_phinet_host(&format!("{typo}.phinet")), None);
+        // Old hex ids are gone.
+        assert_eq!(parse_phinet_host(&format!("{}.phinet", "ab".repeat(32))), None);
         assert_eq!(parse_forward("37372=127.0.0.1:37380"), Some((37372, "127.0.0.1:37380".parse().unwrap())));
         assert_eq!(parse_forward("x=127.0.0.1:1"), None);
         assert_eq!(parse_forward("1=nohost"), None);

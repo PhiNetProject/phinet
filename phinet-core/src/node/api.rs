@@ -405,8 +405,7 @@ impl PhiNode {
         // a descriptor it cannot attribute to a service, and cannot link to
         // the same service next period. Clients derive the same blinded key
         // from the address they typed, so they still know exactly who to ask.
-        let ring_key = match hex::decode(hs_id).ok()
-            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        let ring_key = match crate::hs_identity::parse_hs_id(hs_id)
             .and_then(|pk| crate::hs_blind::blind_public(&pk, period, &salt))
         {
             Some(b) => hex::encode(b),
