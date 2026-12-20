@@ -69,6 +69,7 @@ impl PhiNode {
                 }
             };
             if !removed { continue; }
+            self.forget_link(&id, &conn.queues).await;
             // Evicting the entry is not closing the link. Without this the
             // reader/writer/padding tasks keep the socket open and keep padding
             // a peer we have forgotten, so the remote never sees silence, never
@@ -339,7 +340,9 @@ impl PhiNode {
                         .collect()
                 };
                 for id in drop_ids {
-                    self.peers.write().await.remove(&id);
+                    if let Some(c) = self.peers.write().await.remove(&id) {
+                        self.forget_link(&id, &c.queues).await;
+                    }
                     self.routing.remove_peer(&id);
                     info!("client: released non-guard link {}… (settling onto guards)",
                           &hex::encode(id)[..12]);
@@ -468,193 +471,5 @@ impl PhiNode {
         self.guard_mgr.save_best_effort();
     }
 
-    /// Verify and apply an incoming CertRotate announcement.
-    ///
-    /// Checks performed (in order, all must pass):
-    /// 1. `old_node_id` matches an existing peer in our table.
-    /// 2. `seq` strictly exceeds any previously-seen seq for that id.
-    /// 3. `link_sig` matches the HMAC computed from the peer's
-    ///    rotation_link_key — proves the announcer holds the session
-    ///    key shared with the claimed old identity.
-    /// 4. The new cert passes `PhiCert::verify()` (math is sound).
-    /// 5. `new_node_id` matches the new cert's node_id.
-    ///
-    /// On success, updates the peer entry: key (HashMap index) moves
-    /// from old_id to new_id, PeerInfo.node_id is updated, and the
-    /// routing table is rebalanced. Session keys and the open TCP
-    /// connection are preserved — rotation is purely a credential
-    /// refresh, not a new handshake.
-    pub(super) async fn handle_cert_rotate(&self, msg: crate::wire::CertRotate, src: &Arc<PeerConn>) {
-        // Parse hex IDs
-        let old_id_vec = match hex::decode(&msg.old_node_id) {
-            Ok(v) if v.len() == 32 => v,
-            _ => { debug!("cert rotate: bad old_node_id hex"); return; }
-        };
-        let new_id_vec = match hex::decode(&msg.new_node_id) {
-            Ok(v) if v.len() == 32 => v,
-            _ => { debug!("cert rotate: bad new_node_id hex"); return; }
-        };
-        let mut old_id = [0u8; 32]; old_id.copy_from_slice(&old_id_vec);
-        let mut new_id = [0u8; 32]; new_id.copy_from_slice(&new_id_vec);
 
-        // Defensive: the sender must actually be the one rotating.
-        // Otherwise peer A could broadcast a rotation for peer B.
-        if src.info.node_id != old_id {
-            debug!("cert rotate: src {} claims to rotate {}",
-                   hex::encode(&src.info.node_id[..6]),
-                   hex::encode(&old_id[..6]));
-            return;
-        }
-
-        // (1) Peer must exist in our table under old_id.
-        let peer_arc = match self.peers.read().await.get(&old_id) {
-            Some(p) => Arc::clone(p),
-            None    => { debug!("cert rotate: unknown old peer"); return; }
-        };
-
-        // (2) Replay / stale check.
-        {
-            let mut seen = self.seen_rotation_seqs.write().await;
-            let prev = seen.get(&old_id).copied().unwrap_or(0);
-            if msg.seq <= prev {
-                debug!("cert rotate: stale seq {} ≤ {} for {}",
-                       msg.seq, prev, hex::encode(&old_id[..6]));
-                return;
-            }
-            // Speculatively mark seen so a concurrent replay of the same
-            // announcement is rejected even before (3) and (4) run.
-            seen.insert(old_id, msg.seq);
-        }
-
-        // (3)-(5) Pure-function verification chain: HMAC, cert math,
-        //         node_id binding.
-        let link_key = peer_arc.session.rotation_link_key();
-        if let Err(e) = verify_rotation(&link_key, &msg) {
-            debug!("cert rotate: verification failed: {}", e);
-            return;
-        }
-        // We need the WireCert for the peer entry update below.
-        let wire_cert: crate::cert::WireCert = match serde_json::from_str(&msg.new_cert_json) {
-            Ok(w) => w,
-            Err(e) => { debug!("cert rotate: json re-parse: {}", e); return; }
-        };
-
-        // All checks passed — re-key the peer entry.
-        {
-            let mut peers = self.peers.write().await;
-            let peer = match peers.remove(&old_id) {
-                Some(p) => p,
-                None    => {
-                    debug!("cert rotate: peer vanished during rotation");
-                    return;
-                }
-            };
-            // Update the shared PeerInfo's node_id. peer.info is a value;
-            // the stored Arc<PeerConn> already captures it. We can't
-            // mutate through Arc safely without interior mutability, so
-            // we rebuild the PeerConn Arc with the new info. Keep the
-            // original session (it's wrapped in Arc already).
-            let new_info = crate::dht::PeerInfo {
-                node_id:    new_id,
-                host:       peer.info.host.clone(),
-                port:       peer.info.port,
-                cert:       wire_cert.clone(),
-                static_pub: peer.info.static_pub.clone(),
-            };
-            let updated = Arc::new(PeerConn {
-                info:    new_info.clone(),
-                sender:  peer.sender.clone(),
-                session: Arc::clone(&peer.session),
-                last_seen: AtomicU64::new(crate::com::now_secs()),
-                remote_ip: peer.remote_ip,
-                opened:  peer.opened,
-                // Same link, same pending cells — a rename mustn't drop
-                // traffic already queued for it.
-                queues: Arc::clone(&peer.queues),
-                // Same socket, so the tasks owning it move to the new
-                // entry. Leaving them behind would make the rebuilt peer
-                // uncloseable and strand the link on eviction.
-                tasks: std::sync::Mutex::new(peer.take_tasks()),
-            });
-            peers.insert(new_id, updated);
-            drop(peers);
-
-            // Routing table: drop old, add new.
-            self.routing.remove_peer(&old_id);
-            self.routing.add_peer(new_info);
-        }
-
-        // Also migrate the guard manager entry if present.
-        if self.guard_mgr.is_guard(&old_id) {
-            // Re-add under new id; list() retains old until prune.
-            let entry_host = src.info.host.clone();
-            let entry_port = src.info.port;
-            self.guard_mgr.add_candidate(&new_id, &entry_host, entry_port);
-            self.guard_mgr.mark_success(&new_id);
-            self.guard_mgr.save_best_effort();
-        }
-
-        info!("Peer rotated: {} → {}",
-              hex::encode(&old_id[..6]),
-              hex::encode(&new_id[..6]));
-
-        // Suppress unused lint on vecs we already copied.
-        let _ = (old_id_vec, new_id_vec);
-    }
-
-    pub(super) async fn rotation_loop(self: Arc<Self>) {
-        loop {
-            time::sleep(ROTATE_INTERVAL).await;
-            info!("Rotating cert…");
-            let old_cert = self.cert.read().unwrap().clone();
-            let new_cert = match old_cert.rotate() {
-                Ok(c)  => c,
-                Err(e) => { warn!("Cert rotation: {}", e); continue; }
-            };
-
-            let old_id = old_cert.node_id();
-            let new_id = new_cert.node_id();
-            let new_wire = new_cert.to_wire();
-            let new_json = match serde_json::to_string(&new_wire) {
-                Ok(s) => s,
-                Err(e) => { warn!("rotate: serialize: {}", e); continue; }
-            };
-
-            let seq = self.rotation_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            let ts  = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs()).unwrap_or(0);
-
-            // Install the new cert locally first so self.node_id() changes.
-            *self.cert.write().unwrap() = new_cert;
-
-            // Broadcast to each connected peer, signed per-session.
-            // Snapshot first: holding the peers read guard across send_msg()
-            // deadlocks (send_msg blocks on a full queue, the write-preferring
-            // RwLock then stalls every reader behind a queued teardown writer).
-            // This site is especially dangerous because it runs immediately
-            // after taking cert.write() above, so a stall here holds up
-            // identity rotation as well as the peer table.
-            let peers: Vec<([u8; 32], Arc<PeerConn>)> = {
-                let p = self.peers.read().await;
-                p.iter().map(|(id, c)| (*id, Arc::clone(c))).collect()
-            };
-            for (pid, peer) in peers {
-                let link_key = peer.session.rotation_link_key();
-                let sig      = compute_rotation_sig(
-                    &link_key, &old_id, &new_id, &new_json, seq, ts);
-                let msg = crate::wire::CertRotate {
-                    old_node_id:   hex::encode(old_id),
-                    new_node_id:   hex::encode(new_id),
-                    new_cert_json: new_json.clone(),
-                    seq,
-                    ts,
-                    link_sig:      hex::encode(sig),
-                };
-                if let Err(e) = peer.send_msg(&Message::CertRotate(msg)).await {
-                    debug!("rotate: peer {}: {}", hex::encode(&pid[..6]), e);
-                }
-            }
-        }
-    }
 }

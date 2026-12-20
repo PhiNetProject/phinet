@@ -35,10 +35,22 @@ consensus, sealed-sender messaging, and hidden services.
   can reach it, and on a desktop any local process can.
 - **The com UI** (127.0.0.1:7801) validates `Host` and rejects cross-origin
   requests, so a web page you visit can't drive it.
-- **`identity.json`** holds this node's private x25519 static key, and
+- **`identity.json`** holds this node's private Ed25519 identity key (its
+  node id is that key's hash) and its x25519 static key, and
   `hs_identity_*.json` hold hidden-service private keys. Whoever has them can
   impersonate the node or the site. They're mode 0600 and gitignored — don't
   commit them, don't copy them between machines.
+
+## What an observer sees on a link
+
+Every link runs inside TLS, as Tor's do: a fresh self-signed certificate for
+a random `www.<letters>.com` name, and the same shape of name as SNI. That
+hides the handshake inside an ordinary-looking TLS session. It is not a
+disguise against a censor who blocks TLS to unknown hosts or fingerprints the
+TLS library; use a pluggable transport for that. Identity doesn't rest on the
+certificate: inside TLS, each side signs both ephemeral keys with its
+identity key, so a man in the middle who terminates TLS can't read or join
+the link.
 
 ## Known limitations
 

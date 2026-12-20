@@ -83,6 +83,17 @@ phi status
 
 ---
 
+### Consensus: signed, or an explicit testnet
+
+Circuits are built only from the threshold-signed consensus of the
+authorities you pass with `--trusted-authority` (fetched with
+`--consensus-url` or `--consensus-path`). A small private network with no
+authorities must say so: start every daemon with `--testnet`, and circuits
+use a stand-in consensus built from connected peers. `--testnet` can't be
+combined with `--trusted-authority`.
+
+---
+
 ## Sites (hidden services)
 
 ### Create
@@ -317,7 +328,7 @@ echo '{"cmd":"peers"}' | nc 127.0.0.1 7799
 
 ```
 ~/.phinet/
-  identity.json        Your node identity (cert + PoW solution)
+  identity.json        Your node identity (Ed25519 identity key, link key, cert + PoW)
   sites/
     <hs_id>/
       _meta.json       {name, hs_id, nonce_hex, created}
@@ -327,11 +338,13 @@ echo '{"cmd":"peers"}' | nc 127.0.0.1 7799
         ...
 ```
 
-HS addresses are derived as:
+HS addresses are the service's Ed25519 identity key with a checksum and version, as Tor v3 onion addresses:
 
 ```
-hs_id = hex( BLAKE2b-256( J_bytes || nonce || name )[..20] )
+address = base32( identity_pub ‖ SHA3-256(".phinet checksum" ‖ identity_pub ‖ 0x03)[..2] ‖ 0x03 )   # 56 chars
 ```
+
+A mistyped address fails its checksum locally instead of being looked up.
 
 They are **never indexed** anywhere. Share them out-of-band — the inability to enumerate addresses is a privacy guarantee.
 
@@ -341,9 +354,10 @@ They are **never indexed** anywhere. Share them out-of-band — the inability to
 
 | Property | Implementation |
 |----------|----------------|
-| Node identity | ΦNET v2 cert: n=2p, J-first construction, Miller-Rabin 40-witness |
+| Node identity | Ed25519 identity key; node id = SHA-256("phinet-node-id-v3" ‖ key). Each side signs the link handshake transcript with it, and relay descriptors are self-certifying |
+| Admission cert | ΦNET v2 cert: n=2p, J-first construction, Miller-Rabin 40-witness. Its PoW is bound to the identity key |
 | Peer admission | Argon2id PoW — memory-hard, scales with cert bit size |
-| Key exchange | Hybrid X25519 + ML-KEM-1024 (post-quantum) |
+| Key exchange | X25519 (links and ntor circuits). Not post-quantum: ML-KEM-1024 code exists but isn't wired in yet |
 | Session encryption | ChaCha20-Poly1305, per-direction AtomicU64 nonce counter |
 | Onion routing | 3 hops (5 in --high-security), fixed 512-byte cells |
 | Anti-tagging | AAD = "host:port" at each layer |
@@ -352,7 +366,6 @@ They are **never indexed** anywhere. Share them out-of-band — the inability to
 | HS anonymity | Intro points, PIR-style descriptor fetch |
 | Intro-point DoS | Hashcash puzzle, auto-adjusting 12-28 bits |
 | Post anonymity | Ephemeral X25519 key per board post, SHA-256 MAC |
-| φ-rotation | Cert rotates every hour (same cluster_id, new n) |
 
 ---
 
@@ -360,9 +373,8 @@ They are **never indexed** anywhere. Share them out-of-band — the inability to
 
 - **Board posts are in-memory only** — lost on daemon restart. Persistent storage planned.
 - **BoardFetch** (pull history from peers) is implemented in the wire protocol but no client uses it yet; you only see posts that arrive while your node is running.
-- **Rendezvous protocol** is stubbed — only local-store serving works end-to-end right now. Full Tor-style intro/rendezvous (where the HS and client build separate circuits to a third relay) is the next major piece.
 - **Browser proxy** serves local `.phinet` sites correctly; remote HS fetching goes through the daemon control socket, which returns a 503 if the intro point isn't reachable yet.
-- **ML-KEM** in the handshake is negotiated (empty string = X25519 only) but the full post-quantum upgrade path is implemented and passes the roundtrip test.
+- **ML-KEM** isn't used: links and circuits are classical X25519. The hybrid KEM helpers in `crypto.rs` pass their own tests but nothing calls them yet.
 
 ---
 
@@ -393,17 +405,35 @@ phinet-daemon --port 7700 --socks-port 9150
 curl --socks5-hostname 127.0.0.1:9150 http://<hs_id>.phinet:37372/
 ```
 
-The proxy listens on 127.0.0.1 only and accepts only `CONNECT` to
-`<hs_id>.phinet:<port>` (64-hex ids, or legacy 40-hex). Raw IP addresses and
-other names are refused, so a misconfigured application cannot leak a
-clearnet connection through it. SOCKS reply codes: 0 connected, 2 not a
-.phinet name, 4 hidden service not found, 5 refused (no listener on that
-port), 1 other failure (circuits could not be built after 4 attempts).
+The proxy listens on 127.0.0.1 only. `CONNECT` to `<address>.phinet:<port>`
+opens a hidden-service stream. Any other name or IP address goes out through
+an exit relay on a 3-hop circuit, as with Tor's SOCKS port: nothing is
+connected directly from your machine, and the exit, not your address, is
+what the destination sees. Pass names with `--socks5-hostname` (not
+`--socks5`) so the exit resolves them and your machine never asks its own
+DNS. A malformed `.phinet` name is refused rather than sent to an exit.
+
+Streams are isolated like Tor's IsolateClientAddr and IsolateSOCKSAuth:
+streams from one application with one SOCKS username and password share a
+circuit for up to 10 minutes; a different username (`curl --proxy-user`)
+gets a different circuit, so an exit can't tie the two together. Exits are
+picked from relays whose consensus exit policy accepts the port.
+
+Tor's SOCKS RESOLVE extension (command `0xF0`, as `tor-resolve` sends) looks a
+name up at an exit; the answer holds public addresses only.
+
+SOCKS reply codes: 0 connected, 2 refused (a malformed `.phinet` name, or no
+exit accepts that port), 4 hidden service not found or the exit couldn't
+reach the destination, 5 refused (no listener on that hidden-service port),
+1 other failure (circuits could not be built after 4 attempts).
 
 Library API (`phinet_core::node::hs_stream`): `listen_hs_streams(port)`,
 `hs_connect(descriptor, secrets, consensus, port)`, and `HsStream` with
 `send`, `recv`, `split`, `close`.
 
-Limits: end-to-end cells are not flow-controlled (as for page fetches), so
-a fast sender is not slowed by a slow receiver; streams suit low-volume
-protocols. A node hosting several services shares one set of virtual ports.
+Streams are flow-controlled end to end, as Tor's are: each side may have
+500 cells (about 250 KB) unacknowledged, the reader acknowledges what its
+application has read, and a slow reader holds the sender back rather than
+filling memory. Both ends need this build; against an older peer a sender
+stops after 250 KB. Page fetches are not windowed. A node hosting several
+services shares one set of virtual ports.

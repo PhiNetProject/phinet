@@ -60,6 +60,7 @@ pub enum Decision {
 /// Exit policy state. Default constructor builds a reasonable
 /// restrictive policy. Operators who want a different stance can
 /// edit the blocked_ports list.
+#[derive(Debug, Clone)]
 pub struct ExitPolicy {
     pub blocked_ports: Vec<u16>,
     /// If true (default), refuse any connection to a private/reserved
@@ -133,6 +134,67 @@ impl ExitPolicy {
     }
 }
 
+/// Why an exit won't open a stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitRefusal {
+    /// The name didn't resolve, or resolved to nothing.
+    Unresolvable,
+    /// Every address it resolved to is one this policy refuses.
+    Policy,
+}
+
+impl ExitPolicy {
+    /// Resolve `target` ("host:port") and keep only the addresses this exit
+    /// may connect to: allowed by the policy and not one of the relay's own
+    /// addresses (`own`).
+    ///
+    /// Done before connecting, never after. Checking the peer address once
+    /// the TCP connection is up means the SYN, and the handshake with
+    /// whatever listens there, has already reached a loopback or private
+    /// service by the time the stream is refused.
+    pub async fn resolve_allowed(
+        &self,
+        target: &str,
+        own: &[IpAddr],
+    ) -> std::result::Result<Vec<SocketAddr>, ExitRefusal> {
+        let addrs: Vec<SocketAddr> = match tokio::net::lookup_host(target).await {
+            Ok(a) => a.collect(),
+            Err(_) => return Err(ExitRefusal::Unresolvable),
+        };
+        if addrs.is_empty() { return Err(ExitRefusal::Unresolvable); }
+        let ok: Vec<SocketAddr> = addrs.into_iter()
+            .filter(|a| self.check_post_resolve(a) == Decision::Accept)
+            .filter(|a| !own.contains(&a.ip()))
+            .collect();
+        if ok.is_empty() { Err(ExitRefusal::Policy) } else { Ok(ok) }
+    }
+}
+
+/// Does an exit whose consensus summary is `summary` accept `port`?
+///
+/// Summaries are `default` (this module's default policy: everything but
+/// `DEFAULT_BLOCKED_PORTS`), or Tor's microdescriptor form `accept 80,443`
+/// / `reject 25,1-21` (a `*:` before the ports is allowed). Anything else,
+/// including an empty summary, accepts nothing, so a client never picks an
+/// exit it can't tell will carry the stream.
+pub fn summary_allows(summary: &str, port: u16) -> bool {
+    let s = summary.trim();
+    if s == "default" { return !DEFAULT_BLOCKED_PORTS.contains(&port); }
+    let (accept, list) = if let Some(r) = s.strip_prefix("accept ") { (true, r) }
+        else if let Some(r) = s.strip_prefix("reject ") { (false, r) }
+        else { return false };
+    let list = list.trim().trim_start_matches("*:");
+    let listed = list.split(',').any(|r| {
+        let r = r.trim();
+        if r == "*" { return true; }
+        match r.split_once('-') {
+            Some((a, b)) => matches!((a.parse::<u16>(), b.parse::<u16>()), (Ok(a), Ok(b)) if a <= port && port <= b),
+            None => r.parse::<u16>() == Ok(port),
+        }
+    });
+    listed == accept
+}
+
 /// True if `ip` is loopback, link-local, multicast, broadcast,
 /// private (RFC1918/ULA), or otherwise reserved. Covers both v4 and v6.
 pub fn is_private(ip: &IpAddr) -> bool {
@@ -192,6 +254,20 @@ fn is_private_v6(ip: &Ipv6Addr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn summaries_say_which_ports_an_exit_takes() {
+        assert!(summary_allows("default", 443));
+        assert!(!summary_allows("default", 25));
+        assert!(summary_allows("accept 80,443", 443));
+        assert!(!summary_allows("accept 80,443", 8080));
+        assert!(summary_allows("accept *:443", 443));
+        assert!(summary_allows("accept 1-1024", 22));
+        assert!(!summary_allows("reject 25,1-21", 21));
+        assert!(summary_allows("reject 25,1-21", 443));
+        assert!(!summary_allows("", 443), "an exit that says nothing isn't picked");
+        assert!(!summary_allows("garbage", 443));
+    }
+
     use super::*;
     use std::net::{SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr};
 

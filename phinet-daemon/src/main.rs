@@ -31,7 +31,8 @@ struct SavedIdentity {
     /// older builds still load (they get a fresh key, once).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     static_secret: Option<String>,
-    /// Hex Ed25519 secret, for signing this relay's descriptor.
+    /// Hex Ed25519 secret: the node's identity. Its node id is the hash of
+    /// the public half; links and this relay's descriptor are signed with it.
     ///
     /// Separate from the x25519 static key because they do different jobs:
     /// x25519 agrees keys with one peer on one link, Ed25519 signs statements
@@ -39,15 +40,15 @@ struct SavedIdentity {
     /// statement before this existed, which is why `--family` only worked for
     /// operators who also ran an authority.
     ///
-    /// Optional so identities from older builds still load — they mint one
-    /// once. Minting is safe: it doesn't touch the cert, so the node id and
-    /// every consensus entry stay exactly as they were.
+    /// Optional so identity files from older builds still load; they mint
+    /// one once. That changes the node id (it no longer comes from the cert),
+    /// so such a relay needs a new consensus entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signing_secret: Option<String>,
 }
 
-/// Load or mint the relay's Ed25519 signing key, persisting it alongside the
-/// identity. Returns `None` only if the identity file can't be written.
+/// Load or mint the node's Ed25519 identity key, persisting it in the
+/// identity file. Returns `None` if that file can't be read or written.
 fn load_or_create_signing_key() -> Option<ed25519_dalek::SigningKey> {
     use ed25519_dalek::SigningKey;
     let path = identity_path();
@@ -61,15 +62,14 @@ fn load_or_create_signing_key() -> Option<ed25519_dalek::SigningKey> {
         return Some(SigningKey::from_bytes(&k));
     }
 
-    // First run on this build: mint and save. Doing this once and persisting
-    // it matters — a signing key that changed each restart would invalidate
-    // every pin other relays hold, and they'd read it as impersonation.
+    // First run on this build: mint and save. It must persist: the node id
+    // is this key's hash, so a key that changed each restart would make the
+    // node a stranger to the consensus every time. Refuse to run unsaved.
     let sk = SigningKey::generate(&mut rand::rngs::OsRng);
     saved.signing_secret = Some(hex::encode(sk.to_bytes()));
-    if let Ok(out) = serde_json::to_string_pretty(&saved) {
-        let _ = std::fs::write(&path, out);
-        info!("Minted this relay's descriptor signing key (one-time; node id unchanged)");
-    }
+    let out = serde_json::to_string_pretty(&saved).ok()?;
+    std::fs::write(&path, out).ok()?;
+    info!("Minted this node's identity key (one-time); its node id derives from it");
     Some(sk)
 }
 
@@ -642,6 +642,39 @@ async fn handle_consensus_http(stream: TcpStream, node: Arc<PhiNode>) -> Result<
 // directory at mode 0600, so the barrier is filesystem permissions rather
 // than a hope that nothing else is listening.
 
+/// Load the operator's family key (hex Ed25519 secret), creating it with
+/// owner-only permissions if the file doesn't exist yet.
+fn load_or_create_family_key(path: &std::path::Path) -> Result<ed25519_dalek::SigningKey> {
+    if let Ok(s) = std::fs::read_to_string(path) {
+        let b: [u8; 32] = hex::decode(s.trim()).ok().and_then(|v| v.try_into().ok())
+            .context("not a 64-hex-character key")?;
+        return Ok(ed25519_dalek::SigningKey::from_bytes(&b));
+    }
+    let k = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
+    std::fs::write(path, hex::encode(k.to_bytes()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    info!("Created family key {} — copy it to your other relays", path.display());
+    Ok(k)
+}
+
+/// Relay DoS limits are on unless the operator turns them off.
+const DOS_PROTECTION_DEFAULT: bool = true;
+
+/// `on`/`off` (also `true`/`false`, `1`/`0`); `None` for anything else,
+/// so a following flag isn't swallowed as the value.
+fn parse_on_off(v: Option<&str>) -> Option<bool> {
+    match v? {
+        "on" | "true" | "1"  => Some(true),
+        "off" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 static COOKIE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn control_cookie_path() -> std::path::PathBuf {
@@ -738,6 +771,10 @@ async fn dispatch(req: &Req, node: &Arc<PhiNode>) -> Resp {
                     "exit_policy_summary": d.exit_policy_summary,
                     "host":    d.host,
                     "port":    d.port,
+                    // The whole signed document, so an authority's scanner
+                    // checks the relay's own signature, not this daemon's
+                    // summary of it.
+                    "signed":  d,
                 })).collect::<Vec<_>>(),
                 "guards":    node.guard_stats().iter().map(|(g, st)| serde_json::json!({
                     "guard":     g,
@@ -829,48 +866,16 @@ async fn dispatch(req: &Req, node: &Arc<PhiNode>) -> Resp {
                         }));
                     };
 
-                    // Prefer the verified cached consensus; fall back to
-                    // an ad-hoc one built from connected peers (matches
-                    // the auto_circuit idiom for small private networks).
-                    use phinet_core::directory::{ConsensusDocument, PeerEntry, PeerFlags};
-                    let consensus = match node.cached_consensus.read().await.clone() {
-                        Some(c) => c,
-                        None => {
-                            let peers = node.peers_snapshot().await;
-                            if peers.len() < 3 {
-                                return Resp::ok(serde_json::json!({
-                                    "status":  503,
-                                    "headers": { "Content-Type": "text/html" },
-                                    "body_b64": hex::encode(format!(
-                                        "<h1>No consensus and only {} peer(s)</h1>\
-                                         <p>Need \u{2265}3 relays to build rendezvous circuits.</p>",
-                                        peers.len()).as_bytes()),
-                                }));
-                            }
-                            let entries: Vec<PeerEntry> = peers.iter().map(|p| PeerEntry {
-                                // The peer table doesn't carry family; only
-                                // an operator's own authority can declare it.
-                                family:         String::new(),
-                                node_id_hex:    hex::encode(p.node_id),
-                                host:           p.host.clone(),
-                                port:           p.port,
-                                static_pub_hex: p.static_pub.clone(),
-                                flags: (PeerFlags::STABLE | PeerFlags::FAST
-                                        | PeerFlags::GUARD | PeerFlags::EXIT
-                                        | PeerFlags::RUNNING | PeerFlags::VALID).bits(),
-                                bandwidth_kbs: 1000,
-                                exit_policy_summary: String::new(),
-                            }).collect();
-                            ConsensusDocument {
-                                network_id: "phinet-local".to_string(),
-                                shared_random: String::new(),
-                                srv_commitments: Vec::new(),
-                                valid_after: 0,
-                                valid_until: u64::MAX,
-                                peers: entries,
-                                signatures: Vec::new(),
-                            }
-                        }
+                    // Only the signed consensus (or, on an isolated
+                    // --testnet, the stand-in built from peers).
+                    let consensus = match node.circuit_consensus().await {
+                        Ok(c) => c,
+                        Err(e) => return Resp::ok(serde_json::json!({
+                            "status":  503,
+                            "headers": { "Content-Type": "text/html" },
+                            "body_b64": hex::encode(format!(
+                                "<h1>No consensus</h1><p>{e}</p>").as_bytes()),
+                        })),
                     };
 
                     // Public services need no client secrets. Client-auth
@@ -932,56 +937,17 @@ async fn dispatch(req: &Req, node: &Arc<PhiNode>) -> Resp {
             let name = req.name.as_deref().unwrap_or("").to_string();
             let hs   = node.register_hs(&name).await;
 
-            // Check the per-service authorized client list. If empty,
-            // publish a public descriptor (anyone can resolve). If
-            // populated, encrypt the intro point to those clients.
-            let host = detect_ip();
-            // The intro point IS this node — clients extend their intro
-            // circuit to us and we answer INTRODUCE2 on our normal listener.
-            // Advertising port+1 pointed the terminal EXTEND at a port
-            // nothing binds, so the hop timed out unless the chosen middle
-            // relay happened to already hold a connection to us.
-            let port = node.port;
-
-            let clients_hex = node.store.list_authorized_clients(&hs.hs_id).await;
-            let desc = if clients_hex.is_empty() {
-                let mut d = hs.descriptor(Some(&host), Some(port));
-                // The client encrypts INTRODUCE1 to the key advertised
-                // as `intro_pub`, and the HS decrypts INTRODUCE2 with its
-                // *node* static key (see handle_introduce2). So the
-                // descriptor must advertise the node static key here, not
-                // the HS's dedicated intro_secret pubkey — otherwise the
-                // handshake's ntor would never agree. We also advertise
-                // the HS node id so the client can build the terminal
-                // intro hop toward this node.
-                d.intro_pub = hex::encode(node.static_pub());
-                d.intro_node_id = hex::encode(node.node_id());
-                d
-            } else {
-                // Parse hex pubkeys to [u8; 32]
-                let mut client_pubs: Vec<[u8; 32]> = Vec::new();
-                for h in &clients_hex {
-                    match hex::decode(h).ok().and_then(|v| v.try_into().ok()) {
-                        Some(b) => client_pubs.push(b),
-                        None => {
-                            return Resp::err(&format!(
-                                "hs_register: malformed client pubkey in store: {}", h));
-                        }
-                    }
-                }
-                match hs.descriptor_with_client_auth(
-                    Some(&host), Some(port), &client_pubs,
-                ) {
-                    Ok(d) => {
-                        info!("hs_register: publishing {} with client-auth ({} clients)",
-                            &hs.hs_id[..16], client_pubs.len());
-                        d
-                    }
-                    Err(e) => return Resp::err(&format!(
-                        "hs_register: descriptor_with_client_auth: {}", e)),
-                }
+            // Publishing stands up an intro point at a relay and names that
+            // relay in the descriptor. This node's address never appears in
+            // it. Authorized clients, if any, are read from the store.
+            let consensus = match crate::streams::client_consensus(&node).await {
+                Ok(c) => c,
+                Err(e) => return Resp::err(&format!("hs_register: {e}")),
             };
-            node.broadcast_hs(desc, &hs.identity).await;
+            let clients_hex = node.store.list_authorized_clients(&hs.hs_id).await;
+            if let Err(e) = node.publish_hs(&hs, Some(&consensus)).await {
+                return Resp::err(&format!("hs_register: publish: {e}"));
+            }
             Resp::ok(serde_json::json!({
                 "hs_id":     hs.hs_id,
                 "name":      hs.name,
@@ -1159,7 +1125,7 @@ async fn dispatch(req: &Req, node: &Arc<PhiNode>) -> Resp {
             // The selector picks 3 hops weighted by bandwidth, with
             // /16 subnet diversity, GUARD/EXIT flag constraints, and
             // self-exclusion. Returns the constructed circuit ID.
-            use phinet_core::directory::{ConsensusDocument, PeerEntry, PeerFlags};
+            use phinet_core::directory::ConsensusDocument;
             use phinet_core::path_select::{select_path, PathError};
 
             let consensus = if let Some(path) = req.text.as_deref() {
@@ -1173,48 +1139,24 @@ async fn dispatch(req: &Req, node: &Arc<PhiNode>) -> Resp {
                         &format!("could not load/parse consensus from {path}")),
                 }
             } else {
-                // Construct an ad-hoc consensus from connected peers.
-                // Every peer gets STABLE+FAST+GUARD+EXIT+RUNNING+VALID
-                // because in a small private network every peer is
-                // expected to do everything. Bandwidth is set to 1000
-                // for all peers (uniform random selection).
-                let peers = node.peers_snapshot().await;
-                if peers.len() < 3 {
-                    return Resp::err(&format!(
-                        "auto_circuit: need ≥3 connected peers, have {}",
-                        peers.len()));
-                }
-                let entries: Vec<PeerEntry> = peers.iter().map(|p| {
-                    PeerEntry {
-                        family:         String::new(),
-                        node_id_hex:    hex::encode(p.node_id),
-                        host:           p.host.clone(),
-                        port:           p.port,
-                        static_pub_hex: p.static_pub.clone(),
-                        flags: (PeerFlags::STABLE | PeerFlags::FAST
-                                | PeerFlags::GUARD | PeerFlags::EXIT
-                                | PeerFlags::RUNNING | PeerFlags::VALID).bits(),
-                        bandwidth_kbs: 1000,
-                        exit_policy_summary: String::new(),
-                    }
-                }).collect();
-                ConsensusDocument {
-                    network_id: "phinet-local".to_string(),
-                    shared_random: String::new(),
-                    srv_commitments: Vec::new(),
-                    valid_after: 0,
-                    valid_until: u64::MAX,
-                    peers: entries,
-                    signatures: Vec::new(),
+                // The signed consensus, or the --testnet stand-in.
+                match node.circuit_consensus().await {
+                    Ok(c) => c,
+                    Err(e) => return Resp::err(&format!("auto_circuit: {e}")),
                 }
             };
 
             // Exclude our own node_id so we don't pick ourselves.
             let self_id = hex::encode(node.node_id());
+            // Every circuit enters through a primary guard.
+            let guard = match node.entry_guard(&consensus, &[]).await {
+                Ok(g) => g,
+                Err(e) => return Resp::err(&format!("auto_circuit: {e}")),
+            };
             // OsRng is Send (unlike thread_rng which has thread-local
             // state) so the future containing it can cross threads.
             let mut rng = rand::rngs::OsRng;
-            let path = match select_path(&mut rng, &consensus, &[self_id], None) {
+            let path = match select_path(&mut rng, &consensus, &[self_id], Some(&guard)) {
                 Ok(p) => p,
                 Err(PathError::InsufficientRelays(s)) => {
                     return Resp::err(&format!("path selection: {s}"));
@@ -1308,6 +1250,32 @@ async fn dispatch(req: &Req, node: &Arc<PhiNode>) -> Resp {
                     "bw_measure: no helper available (need ≥2 connected peers)"),
             };
 
+            // VALID means the key the consensus lists is the one this relay
+            // proves: its identity signed it in our link handshake, and the
+            // ntor CREATE below only completes with the matching secret. A
+            // consensus entry carrying any other key is not measured.
+            if let Some(c) = node.cached_consensus.read().await.as_ref() {
+                let listed = c.peers.iter()
+                    .find(|p| p.node_id_hex == hex::encode(target_id))
+                    .map(|p| p.static_pub_hex.clone());
+                if let Some(k) = listed {
+                    if k != target_peer.static_pub {
+                        return Resp::err("bw_measure: the consensus lists a different \
+                                          static key than this relay proves");
+                    }
+                }
+            }
+            // The vote lists the key from the relay's own descriptor when it
+            // has one, so that is the key measured here: a relay whose
+            // descriptor names a key it doesn't hold isn't measured.
+            if let Some(d) = node.known_descriptors().into_iter()
+                .find(|d| d.node_id_hex == hex::encode(target_id))
+            {
+                if d.static_pub_hex != target_peer.static_pub {
+                    return Resp::err("bw_measure: the relay's descriptor names a different \
+                                      static key than it proves");
+                }
+            }
             let target_pub = match hex::decode(&target_peer.static_pub) {
                 Ok(v) if v.len() == 32 => {
                     let mut a = [0u8; 32]; a.copy_from_slice(&v); a
@@ -1741,9 +1709,12 @@ async fn main() -> Result<()> {
     let mut _high_sec      = false;
     let mut verbose       = false;
     let mut client_only   = false;
+    let mut testnet       = false;
     let mut trusted_auths = Vec::<[u8; 32]>::new();
-    let mut family: String = String::new();
-    let mut dos_protection = false;
+    let mut family_key_path: Option<std::path::PathBuf> = None;
+    // On by default, as Tor's relay DoS defences are (dos-spec). Loopback
+    // and consensus relays are exempt, so a local testnet isn't throttled.
+    let mut dos_protection = DOS_PROTECTION_DEFAULT;
     let mut consensus_urls: Vec<String> = Vec::new();
     let mut consensus_path: Option<String> = None;
     // Pluggable transport (obfs4 / meek / snowflake) options.
@@ -1821,6 +1792,11 @@ async fn main() -> Result<()> {
             // circuits and HS fetch still work; this node just
             // doesn't accept inbound connections.
             "--client-only"     => client_only = true,
+            // Isolated test network with no directory authorities: build
+            // circuits from the connected peers. Refused alongside
+            // --trusted-authority, so a production node can't drift into
+            // trusting an unsigned peer list.
+            "--testnet"         => testnet = true,
 
             // Add a trusted directory authority by hex-encoded
             // Ed25519 public key (32 bytes = 64 hex chars). Repeat
@@ -1844,24 +1820,33 @@ async fn main() -> Result<()> {
 
             // URL of an HTTPS-served consensus document. The daemon
             // periodically fetches this, verifies the signatures
-            // Turn on per-address rate limiting. Recommended for any relay
-            // reachable from the internet; off by default so a testnet
-            // doesn't silently throttle itself.
+            // Per-address rate limiting: on unless `--dos-protection off`.
+            // A bare `--dos-protection` or `on` keeps it on.
             "--dos-protection" => {
-                dos_protection = true;
+                match parse_on_off(args.get(i+1).map(|s| s.as_str())) {
+                    Some(v) => { dos_protection = v; i += 1; }
+                    None => dos_protection = true,
+                }
             }
 
-            // Operator family label. Set the same value on every relay you
-            // run: clients then refuse to put two of them in one circuit,
-            // because two relays under one operator are one relay for
-            // correlation purposes. Leave unset if this is your only relay.
-            "--family" => {
+            // Operator family key file (prop 321). Use the same file on
+            // every relay you run: clients then refuse to put two of them in
+            // one circuit, because two relays under one operator are one
+            // relay for correlation purposes. Created on first use; copy it
+            // to your other relays. Leave unset if this is your only relay.
+            "--family-key" => {
                 if let Some(s) = args.get(i+1) {
-                    family = s.clone();
+                    family_key_path = Some(std::path::PathBuf::from(s));
                 } else {
-                    eprintln!("Usage: --family <label shared by all your relays>");
+                    eprintln!("Usage: --family-key <file shared by all your relays>");
                 }
                 i += 1;
+            }
+            "--family" => {
+                eprintln!("--family took a free-form label, which any relay could copy. \
+                           Families are keys now: use --family-key <file> with the same \
+                           file on all your relays.");
+                std::process::exit(2);
             }
 
             // against --trusted-authority, and uses it for path
@@ -1943,12 +1928,19 @@ async fn main() -> Result<()> {
         .init();
 
     let (cert, keypair) = load_or_create(cert_bits, reset)?;
+    // The Ed25519 key is this node's identity: its node id is the key's hash,
+    // and links and descriptors are signed with it.
+    let identity = load_or_create_signing_key()
+        .context("could not load or save the node's identity key")?;
     let _ = COOKIE.set(load_or_create_cookie()?);
     let store = Arc::new(SiteStore::new());
-    let mut node  = PhiNode::new_with_keypair(&host, port, cert, store, keypair);
-    if !family.is_empty() {
-        info!("Operator family: {} — clients won't put two of your relays in one circuit", family);
-        node.set_family(family.clone());
+    let mut node  = PhiNode::new_with_identity(&host, port, cert, store, keypair, identity);
+    if let Some(path) = &family_key_path {
+        let key = load_or_create_family_key(path)
+            .with_context(|| format!("family key {}", path.display()))?;
+        node.set_family_key(key);
+        info!("Operator family {}… — clients won't put two of your relays in one circuit",
+              &node.family()[..16]);
     }
     // Remember which guards we're willing to use, across restarts. A sample
     // that resets each launch is no bound at all.
@@ -1956,20 +1948,14 @@ async fn main() -> Result<()> {
         node.load_guard_sample(dir.join("guard_sample.json"));
     }
 
-    // Give the node its descriptor signing key. Without it the relay can't
-    // make a claim anyone can check, and `--family` goes back to only working
-    // for people who run an authority.
-    if let Some(sk) = load_or_create_signing_key() {
-        node.set_signing_key(sk);
-    } else {
-        warn!("could not load or mint a descriptor signing key — this relay \
-               won't be able to declare its family to other authorities");
-    }
     if dos_protection {
         info!("DoS protection on: max {} circuits/min and {} connections per address \
                (consensus relays and loopback exempt)",
               phinet_core::dos::MAX_CIRCUITS_PER_MIN, phinet_core::dos::MAX_CONNS_PER_IP);
         node.set_dos_protection(true);
+    } else {
+        warn!("DoS protection off (--dos-protection off): any address can open \
+               unlimited circuits and connections");
     }
 
     // Pluggable transport: if requested, spawn the PT managed proxy and
@@ -2052,6 +2038,17 @@ async fn main() -> Result<()> {
     // Apply --client-only flag.
     if client_only {
         node.client_only.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    if testnet {
+        if !trusted_auths.is_empty() {
+            eprintln!("--testnet builds circuits from an unsigned peer list and \
+                       can't be combined with --trusted-authority");
+            std::process::exit(2);
+        }
+        warn!("--testnet: circuits use an unsigned consensus built from connected \
+               peers. Never run a real network this way.");
+        node.unsigned_testnet.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     // Populate trusted directory authorities. Without at least one,
@@ -2144,28 +2141,14 @@ async fn main() -> Result<()> {
                           &hs.hs_id[..12.min(hs.hs_id.len())]);
                     continue;
                 }
-                let host = detect_ip();
-                let port = hs_node.port;   // intro point is this node's listener
-                let clients_hex = hs_node.store.list_authorized_clients(&hs.hs_id).await;
-                let desc = if clients_hex.is_empty() {
-                    let mut d = hs.descriptor(Some(&host), Some(port));
-                    d.intro_pub     = hex::encode(hs_node.static_pub());
-                    d.intro_node_id = hex::encode(hs_node.node_id());
-                    d
-                } else {
-                    let mut pubs: Vec<[u8; 32]> = Vec::new();
-                    for h in &clients_hex {
-                        if let Some(b) = hex::decode(h).ok().and_then(|v| v.try_into().ok()) {
-                            pubs.push(b);
-                        }
-                    }
-                    match hs.descriptor_with_client_auth(Some(&host), Some(port), &pubs) {
-                        Ok(d)  => d,
-                        Err(e) => { warn!("startup: {} client-auth descriptor: {}",
-                                          &hs.hs_id[..12], e); continue; }
-                    }
+                let consensus = match crate::streams::client_consensus(&hs_node).await {
+                    Ok(c) => c,
+                    Err(e) => { warn!("startup: {}: {}", &hs.hs_id[..12], e); continue; }
                 };
-                hs_node.broadcast_hs(desc, &hs.identity).await;
+                if let Err(e) = hs_node.publish_hs(&hs, Some(&consensus)).await {
+                    warn!("startup: publish {}: {}", &hs.hs_id[..12], e);
+                    continue;
+                }
                 info!("startup: republished {}.phinet", &hs.hs_id[..12.min(hs.hs_id.len())]);
             }
         });
@@ -2282,9 +2265,28 @@ fn print_banner(node: &Arc<PhiNode>, ctl_port: u16) {
     );
 }
 
-fn detect_ip() -> String {
-    std::net::UdpSocket::bind("0.0.0.0:0").ok()
-        .and_then(|s| { s.connect("8.8.8.8:80").ok()?; s.local_addr().ok() })
-        .map(|a| a.ip().to_string())
-        .unwrap_or_else(|| "127.0.0.1".to_string())
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+
+    #[test]
+    fn family_key_file_is_created_once_and_reused() {
+        let p = std::env::temp_dir()
+            .join(format!("phinet-family-test-{}", std::process::id())).join("family.key");
+        let _ = std::fs::remove_file(&p);
+        let a = load_or_create_family_key(&p).unwrap();
+        let b = load_or_create_family_key(&p).unwrap();
+        assert_eq!(a.to_bytes(), b.to_bytes(), "same file, same family");
+        std::fs::write(&p, "nope").unwrap();
+        assert!(load_or_create_family_key(&p).is_err());
+    }
+
+    #[test]
+    fn dos_protection_is_on_unless_turned_off() {
+        assert!(DOS_PROTECTION_DEFAULT);
+        assert_eq!(parse_on_off(Some("off")), Some(false));
+        assert_eq!(parse_on_off(Some("on")), Some(true));
+        assert_eq!(parse_on_off(Some("--family")), None, "a following flag isn't a value");
+        assert_eq!(parse_on_off(None), None);
+    }
 }

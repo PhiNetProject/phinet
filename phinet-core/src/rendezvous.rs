@@ -181,6 +181,9 @@ pub struct IntroducePlaintext {
     pub rp_host:    String,    // IPv4 dotted
     pub rp_port:    u16,
     pub cookie:     [u8; COOKIE_LEN],
+    /// Proof of work against the seed in the service's descriptor
+    /// (prop 327); `None` when the client did none.
+    pub pow:        Option<crate::pow_effort::PowSolution>,
 }
 
 impl Introduce {
@@ -303,6 +306,15 @@ fn encode_intro_plaintext(p: &IntroducePlaintext) -> Vec<u8> {
     out.extend_from_slice(&host_bytes[..20]);
     out.extend_from_slice(&p.rp_port.to_be_bytes());
     assert_eq!(out.len(), INTRO1_PLAINTEXT_LEN);
+    // Optional PoW extension: 1, seed (32), effort (4), nonce (8).
+    if let Some(sol) = &p.pow {
+        if let Ok(seed) = <[u8; 32]>::try_from(hex::decode(&sol.seed_hex).unwrap_or_default()) {
+            out.push(1);
+            out.extend_from_slice(&seed);
+            out.extend_from_slice(&sol.effort.to_be_bytes());
+            out.extend_from_slice(&sol.nonce.to_be_bytes());
+        }
+    }
     out
 }
 
@@ -316,7 +328,15 @@ fn decode_intro_plaintext(buf: &[u8]) -> Result<IntroducePlaintext> {
     let hlen           = host_raw.iter().position(|&b| b == 0).unwrap_or(20);
     let rp_host        = String::from_utf8_lossy(&host_raw[..hlen]).to_string();
     let rp_port        = u16::from_be_bytes([buf[72], buf[73]]);
-    Ok(IntroducePlaintext { rp_node_id, rp_host, rp_port, cookie })
+    let rest           = &buf[INTRO1_PLAINTEXT_LEN..];
+    let pow = if rest.len() >= 1 + 32 + 4 + 8 && rest[0] == 1 {
+        Some(crate::pow_effort::PowSolution {
+            seed_hex: hex::encode(&rest[1..33]),
+            effort:   u32::from_be_bytes(rest[33..37].try_into().unwrap()),
+            nonce:    u64::from_be_bytes(rest[37..45].try_into().unwrap()),
+        })
+    } else { None };
+    Ok(IntroducePlaintext { rp_node_id, rp_host, rp_port, cookie, pow })
 }
 
 // ── RENDEZVOUS1 / RENDEZVOUS2 ─────────────────────────────────────────
@@ -565,9 +585,18 @@ mod tests {
             rp_host:    "192.168.1.42".into(),
             rp_port:    7700,
             cookie:     [0xDD; COOKIE_LEN],
+            pow:        None,
         };
         let enc = encode_intro_plaintext(&pt);
         let dec = decode_intro_plaintext(&enc).unwrap();
+        assert!(dec.pow.is_none());
+        let with = IntroducePlaintext {
+            pow: Some(crate::pow_effort::PowSolution {
+                seed_hex: hex::encode([7u8; 32]), effort: 1234, nonce: 99 }),
+            ..pt.clone()
+        };
+        let back = decode_intro_plaintext(&encode_intro_plaintext(&with)).unwrap();
+        assert_eq!(back.pow, with.pow);
         assert_eq!(dec.rp_node_id, pt.rp_node_id);
         assert_eq!(dec.rp_host,    pt.rp_host);
         assert_eq!(dec.rp_port,    pt.rp_port);
@@ -586,6 +615,7 @@ mod tests {
             rp_host:    "10.0.0.1".into(),
             rp_port:    9001,
             cookie:     fresh_cookie(),
+            pow: None,
         };
 
         let (intro, _client_sk) = Introduce::build_for_hs(&hs_pub, &auth_key_pub, &plaintext);
@@ -614,6 +644,7 @@ mod tests {
                 rp_host:    "1.1.1.1".into(),
                 rp_port:    1,
                 cookie:     [0; COOKIE_LEN],
+                pow: None,
             });
         // Flip a bit in the ciphertext
         intro.enc_payload[0] ^= 1;
@@ -636,6 +667,7 @@ mod tests {
                 rp_host:    "1.1.1.1".into(),
                 rp_port:    1,
                 cookie:     [0; COOKIE_LEN],
+                pow: None,
             });
         // Wrong HS tries to open
         let res = intro.open_at_hs(&wrong_sec, &wrong_pub);
@@ -736,6 +768,7 @@ mod tests {
             rp_host:    "203.0.113.5".into(),
             rp_port:    443,
             cookie,
+            pow: None,
         };
 
         // Client builds INTRODUCE1

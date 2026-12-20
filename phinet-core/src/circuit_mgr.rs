@@ -70,7 +70,7 @@ use crate::{
 };
 use sha2::Digest;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+
 
 /// Opaque peer identifier. In node.rs this is the peer's 32-byte node_id;
 /// here we abstract over it so the manager can be tested independently.
@@ -80,6 +80,48 @@ pub type PeerId = [u8; 32];
 
 /// Client-originated circuit. Hops are in build order: `hops[0]` is
 /// the guard (the peer we have a direct TCP connection to).
+/// Authenticated SENDMEs (prop 289). The sender of DATA remembers the
+/// digest of every `CC_SENDME_INC`-th DATA cell it sends; a SENDME must
+/// echo the oldest one. A peer can't then acknowledge cells it never
+/// received to open the window and pull data faster than it reads.
+#[derive(Debug, Default)]
+pub struct SendmeAuth {
+    data_sent: u64,
+    expected:  std::collections::VecDeque<u32>,
+}
+
+/// Version byte of an authenticated SENDME body.
+pub const SENDME_V1: u8 = 1;
+
+impl SendmeAuth {
+    /// Record a cell we just stamped and are about to send.
+    pub fn note_sent(&mut self, cmd: crate::circuit::RelayCommand, digest: u32) {
+        if cmd != crate::circuit::RelayCommand::Data { return; }
+        self.data_sent += 1;
+        if self.data_sent % crate::congestion::CC_SENDME_INC as u64 == 0 {
+            self.expected.push_back(digest);
+            // A peer that never acknowledges can't grow this without bound.
+            while self.expected.len() > 1024 { self.expected.pop_front(); }
+        }
+    }
+
+    /// Check a circuit SENDME body. Consumes the expected digest only on
+    /// a match, so a bad SENDME doesn't desynchronise the good ones.
+    pub fn check(&mut self, body: &[u8]) -> bool {
+        let ok = body.len() >= 5 && body[0] == SENDME_V1
+            && self.expected.front().map(|d| d.to_be_bytes()) == Some(body[1..5].try_into().unwrap());
+        if ok { self.expected.pop_front(); }
+        ok
+    }
+
+    /// The body of the SENDME acknowledging the DATA cell with `digest`.
+    pub fn body(digest: u32) -> Vec<u8> {
+        let mut b = vec![SENDME_V1];
+        b.extend_from_slice(&digest.to_be_bytes());
+        b
+    }
+}
+
 pub struct OriginCircuit {
     pub id:   CircuitId,
     pub peer: PeerId,             // the guard peer
@@ -107,6 +149,8 @@ pub struct OriginCircuit {
     /// must match `CC_SENDME_INC` so the far end's controller frees
     /// exactly one window's worth of in-flight cells per SENDME.
     pub circ_delivered_since_sendme: i32,
+    /// Digests a circuit SENDME must echo (prop 289).
+    pub sendme_auth: SendmeAuth,
     /// Instant of the most recent activity on this circuit (cell sent
     /// or received in either direction). Used by the idle-eviction
     /// loop to drop circuits that haven't been used in
@@ -141,6 +185,7 @@ impl OriginCircuit {
             streams: std::sync::Arc::new(crate::stream::StreamMux::new()),
             cc: crate::congestion::Vegas::new(),
             circ_delivered_since_sendme: 0,
+            sendme_auth: SendmeAuth::default(),
             last_activity: std::time::Instant::now(),
             padding_scheduler: std::sync::Arc::new(crate::padding::NoPadding),
             e2e: None,
@@ -224,11 +269,13 @@ impl OriginCircuit {
         // exit circuit) we stamp at the terminal hop as before.
         let mut payload = if let Some(e2e) = self.e2e.as_mut() {
             relay.stamp_digest(&mut e2e.forward_digest);
+            self.sendme_auth.note_sent(relay.command, relay.digest);
             let mut p = relay.to_payload();
             onion_encrypt_forward(e2e, &mut p);
             p
         } else {
             relay.stamp_digest(&mut self.hops[target_hop].forward_digest);
+            self.sendme_auth.note_sent(relay.command, relay.digest);
             relay.to_payload()
         };
         // Encrypt innermost-first: target_hop down to 0
@@ -316,6 +363,8 @@ pub struct RelayCircuit {
     pub cc: crate::congestion::Vegas,
     /// Exit-side inbound DATA count for circuit SENDME emission.
     pub circ_delivered_since_sendme: i32,
+    /// Digests a circuit SENDME must echo (prop 289).
+    pub sendme_auth: SendmeAuth,
     /// Instant of the most recent cell activity on this relay circuit.
     /// Used by idle-eviction — a relay that hasn't forwarded anything
     /// in CIRCUIT_IDLE_TIMEOUT is torn down to free middle-hop state.
@@ -361,6 +410,17 @@ impl RelayCircuit {
 
 // ── Manager ───────────────────────────────────────────────────────────
 
+/// Where cells for one link are queued. Pushing is synchronous so it can
+/// happen while the circuit manager is still locked: a cell's place in the
+/// link queue must match the order it was encrypted in, because each hop's
+/// cipher and digest advance per cell and the far end decrypts in arrival
+/// order. Encrypting under the lock and queueing after releasing it let two
+/// tasks sending on one circuit (a stream's DATA and its SENDME, say) swap
+/// places, and from then on every cell on the circuit decrypted to garbage.
+pub trait CellSink: Send + Sync {
+    fn push_cell(&self, circ_id: u32, cell: &[u8; crate::circuit::CELL_SIZE]);
+}
+
 #[derive(Default)]
 pub struct CircuitManager {
     pub origins: HashMap<CircuitId, OriginCircuit>,
@@ -368,8 +428,9 @@ pub struct CircuitManager {
     /// Inverse: given next-peer side of a relay circuit, find the pair.
     /// Used when a CREATED or backward RELAY cell arrives from the far side.
     pub relay_by_next: HashMap<(PeerId, CircuitId), (PeerId, CircuitId)>,
+    /// Each live link's cell queue, by peer id (see `CellSink`).
+    pub links: HashMap<PeerId, std::sync::Arc<dyn CellSink>>,
     /// Monotonic allocator for circuit IDs we originate.
-    next_origin_id: AtomicU32,
 
     // ── Rendezvous state ──────────────────────────────────────────────
 
@@ -416,12 +477,23 @@ pub struct CircuitManager {
 }
 
 impl CircuitManager {
+    /// Queue a cell on `peer`'s link now, while the caller still holds the
+    /// manager, so it can't be overtaken by a cell encrypted after it.
+    /// Returns false if the link isn't known (the caller falls back to the
+    /// unordered path, which is what a missing link gets anyway).
+    pub fn send_cell(&self, peer: &PeerId, cell: &[u8; crate::circuit::CELL_SIZE]) -> bool {
+        match self.links.get(peer) {
+            Some(l) => { l.push_cell(u32::from_le_bytes(cell[0..4].try_into().unwrap()), cell); true }
+            None => false,
+        }
+    }
+
     pub fn new() -> Self {
         Self {
             origins:        HashMap::new(),
             relays:         HashMap::new(),
             relay_by_next:  HashMap::new(),
-            next_origin_id: AtomicU32::new(0x80_00_00_00), // high bit set = originator
+            links:          HashMap::new(),
             intro_circuits:      HashMap::new(),
             intro_registered:    HashMap::new(),
             rendezvous_cookies:  HashMap::new(),
@@ -431,8 +503,32 @@ impl CircuitManager {
         }
     }
 
-    fn fresh_origin_id(&self) -> CircuitId {
-        CircuitId(self.next_origin_id.fetch_add(1, Ordering::Relaxed))
+    /// A circuit id that nothing uses yet on the link to `peer`.
+    ///
+    /// Ids are random with the high bit set, as Tor picks them per link
+    /// (tor-spec §5.1.1). They used to count up from 0x80000000 on every
+    /// node, so two nodes' circuits routinely carried the same id, and a
+    /// relay that was also an origin read the other node's cells as its
+    /// own circuit.
+    pub fn free_circ_id_on(&self, peer: &PeerId) -> CircuitId {
+        use rand::RngCore;
+        loop {
+            let cid = CircuitId(rand::rngs::OsRng.next_u32() | 0x8000_0000);
+            if self.origins.contains_key(&cid)
+                || self.relays.contains_key(&(*peer, cid))
+                || self.relay_by_next.contains_key(&(*peer, cid))
+            {
+                continue;
+            }
+            return cid;
+        }
+    }
+
+    /// True when `cid` is a circuit we originated *through `peer`*.
+    /// A cell on the same id from any other link belongs to someone
+    /// else's circuit and must never reach our origin handler.
+    pub fn origin_on(&self, cid: CircuitId, peer: &PeerId) -> bool {
+        self.origins.get(&cid).map_or(false, |c| &c.peer == peer)
     }
 
     /// Install a padding scheduler on an existing origin circuit.
@@ -526,7 +622,7 @@ impl CircuitManager {
         guard_id:   &[u8; 32],
         guard_b:    &[u8; 32],
     ) -> Result<(CircuitId, [u8; crate::circuit::CELL_SIZE])> {
-        let cid = self.fresh_origin_id();
+        let cid = self.free_circ_id_on(&guard_peer);
         let mut c = OriginCircuit::new(cid, guard_peer);
 
         let (hs, client_msg) = ntor::client_handshake_start(guard_id, guard_b);
@@ -636,6 +732,9 @@ impl CircuitManager {
         my_b_sec:        &x25519_dalek::StaticSecret,
         client_msg:      &[u8; CLIENT_HANDSHAKE_LEN],
     ) -> Result<[u8; crate::circuit::CELL_SIZE]> {
+        if self.relays.contains_key(&(from_peer, cid)) || self.origin_on(cid, &from_peer) {
+            return Err(Error::Handshake("CREATE reuses a circuit id live on this link".into()));
+        }
         let (keys, reply) = ntor::server_handshake(my_id, my_b_pub, my_b_sec, client_msg)?;
         let hop = HopState::from_ntor(&keys);
 
@@ -649,6 +748,7 @@ impl CircuitManager {
             exit_streams:      std::sync::Arc::new(crate::stream::StreamMux::new()),
             cc:                          crate::congestion::Vegas::new(),
             circ_delivered_since_sendme: 0,
+            sendme_auth: SendmeAuth::default(),
             last_activity:               std::time::Instant::now(),
         };
         self.relays.insert((from_peer, cid), rc);
@@ -813,9 +913,13 @@ impl CircuitManager {
         // partner is left registered as an origin/relay; the caller
         // (node dispatch) is responsible for forwarding a DESTROY to it.
         self.unbridge_rendezvous((from_peer, cid));
-        self.origins.remove(&cid);
-        self.e2e_keys.remove(&cid);
-        self.intro_circuits.retain(|_, c| *c != cid);
+        // Our own circuit dies only when its guard link tears it down.
+        // Another peer reusing the id says nothing about ours.
+        if self.origins.get(&cid).map_or(true, |c| c.peer == from_peer) {
+            self.origins.remove(&cid);
+            self.e2e_keys.remove(&cid);
+            self.intro_circuits.retain(|_, c| *c != cid);
+        }
         self.intro_registered.remove(&(from_peer, cid));
     }
 
@@ -1290,6 +1394,45 @@ mod tests {
     }
 
     #[test]
+    fn another_links_cells_on_our_circuit_id_are_not_ours() {
+        let mut mgr = CircuitManager::new();
+        let guard = [0x11u8; 32];
+        let other = [0x22u8; 32];
+        let (cid, _) = mgr.start_circuit(guard, &[0x33; 32],
+            &PublicKey::from(&StaticSecret::random_from_rng(OsRng)).to_bytes()).unwrap();
+
+        assert!(mgr.origin_on(cid, &guard));
+        assert!(!mgr.origin_on(cid, &other), "a cell from another link must not reach our origin handler");
+
+        // A stranger's DESTROY on the same id leaves our circuit alone.
+        mgr.destroy(other, cid);
+        assert!(mgr.origins.contains_key(&cid), "another link's DESTROY tore down our circuit");
+        mgr.destroy(guard, cid);
+        assert!(!mgr.origins.contains_key(&cid));
+    }
+
+    #[test]
+    fn origin_ids_are_random_not_a_shared_counter() {
+        // Every node used to start at 0x80000000, so two nodes' first
+        // circuits always collided.
+        let a = CircuitManager::new().free_circ_id_on(&[1; 32]);
+        let b = CircuitManager::new().free_circ_id_on(&[1; 32]);
+        assert_ne!(a, b);
+        assert!(a.0 & 0x8000_0000 != 0);
+    }
+
+    #[test]
+    fn create_reusing_a_live_id_on_the_link_is_refused() {
+        let mut mgr = CircuitManager::new();
+        let guard = [0x11u8; 32];
+        let b_sec = StaticSecret::random_from_rng(OsRng);
+        let b_pub = PublicKey::from(&b_sec).to_bytes();
+        let (cid, _) = mgr.start_circuit(guard, &[0x33; 32], &b_pub).unwrap();
+        let (_, msg) = crate::ntor::client_handshake_start(&[0x44; 32], &b_pub);
+        assert!(mgr.handle_create(guard, cid, &[0x44; 32], &b_pub, &b_sec, &msg).is_err());
+    }
+
+    #[test]
     fn destroy_cleans_rendezvous_state() {
         let mut mgr = CircuitManager::new();
         let cid = CircuitId(0xFF);
@@ -1306,6 +1449,23 @@ mod tests {
     }
 
     // ── Circuit-level flow control ───────────────────────────────────
+
+    #[test]
+    fn sendme_must_echo_the_digest_of_a_cell_we_sent() {
+        use crate::circuit::RelayCommand;
+        let inc = crate::congestion::CC_SENDME_INC as u32;
+        let mut a = SendmeAuth::default();
+        // Nothing sent yet: an early SENDME acknowledges nothing.
+        assert!(!a.check(&SendmeAuth::body(0)));
+        assert!(!a.check(&[]), "an empty (unauthenticated) SENDME is refused");
+        for i in 1..=inc {
+            a.note_sent(RelayCommand::Data, 1000 + i);
+            a.note_sent(RelayCommand::SendMe, 7); // not DATA: not counted
+        }
+        assert!(!a.check(&SendmeAuth::body(1000 + inc - 1)), "wrong cell's digest");
+        assert!(a.check(&SendmeAuth::body(1000 + inc)));
+        assert!(!a.check(&SendmeAuth::body(1000 + inc)), "each digest acknowledges once");
+    }
 
     #[test]
     fn origin_circuit_starts_at_init_cwnd() {
@@ -1394,6 +1554,7 @@ mod tests {
             exit_streams: std::sync::Arc::new(crate::stream::StreamMux::new()),
             cc:                          crate::congestion::Vegas::new(),
             circ_delivered_since_sendme: 0,
+            sendme_auth: SendmeAuth::default(),
             last_activity:               std::time::Instant::now(),
         };
         assert_eq!(rc.cc.inflight(), 0);

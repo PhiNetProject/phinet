@@ -42,9 +42,15 @@ pub struct AdmissionPoW {
     pub p_cost: u32,
 }
 
-pub fn solve_admission(cert: &PhiCert) -> Result<AdmissionPoW> {
+/// Solve the admission proof-of-work for `cert` and the node's Ed25519
+/// identity key.
+///
+/// The proof covers the identity key, so it costs one solve per identity
+/// and can't be lifted onto another one: a proof seen on the wire is only
+/// good for the node that made it.
+pub fn solve_admission(cert: &PhiCert, identity_pub: &[u8; 32]) -> Result<AdmissionPoW> {
     let p    = ArgonParams::for_cert(cert.bits);
-    let pass = cert_canonical_bytes(cert);
+    let pass = admission_input(cert, identity_pub);
     let salt = SaltString::generate(&mut Argon2OsRng);
 
     let params = Params::new(p.m_cost, p.t_cost, p.p_cost, None)
@@ -65,18 +71,45 @@ pub fn solve_admission(cert: &PhiCert) -> Result<AdmissionPoW> {
     Ok(AdmissionPoW { hash, salt: salt.to_string(), m_cost: p.m_cost, t_cost: p.t_cost, p_cost: p.p_cost })
 }
 
-pub fn verify_admission(cert: &PhiCert, pow: &AdmissionPoW) -> bool {
-    let pass   = cert_canonical_bytes(cert);
-    let params = match Params::new(pow.m_cost, pow.t_cost, pow.p_cost, None) {
-        Ok(p)  => p,
-        Err(_) => return false,
-    };
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+/// Check a peer's admission proof-of-work for `cert`.
+///
+/// Argon2 verification recomputes the hash with the parameters encoded in
+/// the hash string itself, and those come from the peer. So the cost has to
+/// be checked here: at least what `solve_admission` uses for this cert size
+/// (or a peer could prove nothing with `m=8,t=1`), and at most the largest
+/// cost any honest node uses (or a peer could make us allocate gigabytes
+/// per handshake). The `m_cost`/`t_cost`/`p_cost` fields of `AdmissionPoW`
+/// are informational and not trusted.
+pub fn verify_admission(cert: &PhiCert, identity_pub: &[u8; 32], pow: &AdmissionPoW) -> bool {
     let parsed = match PasswordHash::new(&pow.hash) {
         Ok(h)  => h,
         Err(_) => return false,
     };
+    if parsed.algorithm.as_str() != "argon2id" { return false; }
+    let params = match Params::try_from(&parsed) {
+        Ok(p)  => p,
+        Err(_) => return false,
+    };
+    let min = ArgonParams::for_cert(cert.bits);
+    let max = ArgonParams::for_cert(CertBits::B2048);
+    let within = |v: u32, lo: u32, hi: u32| v >= lo && v <= hi;
+    if !within(params.m_cost(), min.m_cost, max.m_cost)
+        || !within(params.t_cost(), min.t_cost, max.t_cost)
+        || !within(params.p_cost(), min.p_cost, max.p_cost)
+    {
+        return false;
+    }
+    let pass   = admission_input(cert, identity_pub);
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     argon2.verify_password(&pass, &parsed).is_ok()
+}
+
+/// What the admission proof is computed over: the cert and the identity key.
+fn admission_input(cert: &PhiCert, identity_pub: &[u8; 32]) -> Vec<u8> {
+    let mut b = cert_canonical_bytes(cert);
+    b.extend_from_slice(b"phinet-admission-v3");
+    b.extend_from_slice(identity_pub);
+    b
 }
 
 fn cert_canonical_bytes(cert: &PhiCert) -> Vec<u8> {
@@ -203,6 +236,39 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A proof hashed with almost no work must not admit a peer: the
+    /// verifier used to recompute with whatever cost the hash string named.
+    #[test]
+    fn admission_pow_rejects_cheap_parameters() {
+        let cert = PhiCert::generate(CertBits::B256).unwrap();
+        let salt = SaltString::generate(&mut Argon2OsRng);
+        let cheap = Params::new(8, 1, 1, None).unwrap();
+        let hash = Argon2::new(Algorithm::Argon2id, Version::V0x13, cheap)
+            .hash_password(&admission_input(&cert, &[7; 32]), &salt).unwrap().to_string();
+        // Claim honest costs in the informational fields; only the hash counts.
+        let p = ArgonParams::for_cert(cert.bits);
+        let pow = AdmissionPoW { hash, salt: salt.to_string(),
+                                 m_cost: p.m_cost, t_cost: p.t_cost, p_cost: p.p_cost };
+        assert!(!verify_admission(&cert, &[7; 32], &pow), "a near-free proof must be refused");
+        // An honest proof still passes.
+        assert!(verify_admission(&cert, &[7; 32], &solve_admission(&cert, &[7; 32]).unwrap()));
+    }
+
+    /// A proof naming a cost far above any honest node's is refused before
+    /// the verifier tries to allocate it.
+    #[test]
+    fn admission_pow_rejects_absurd_parameters() {
+        let cert = PhiCert::generate(CertBits::B256).unwrap();
+        let pow = AdmissionPoW {
+            hash: "$argon2id$v=19$m=67108864,t=3,p=1$c29tZXNhbHRzb21lc2FsdA$\
+                   AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".replace(' ', ""),
+            salt: String::new(), m_cost: 0, t_cost: 0, p_cost: 0,
+        };
+        let t0 = std::time::Instant::now();
+        assert!(!verify_admission(&cert, &[7; 32], &pow));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+    }
 
     #[test]
     fn intro_puzzle_solve_verify() {

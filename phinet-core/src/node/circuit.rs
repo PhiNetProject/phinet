@@ -39,31 +39,6 @@ use x25519_dalek::PublicKey;
 
 
 impl PhiNode {
-    // ── Onion ─────────────────────────────────────────────────────────
-
-    pub(super) async fn handle_onion(&self, msg: Onion) {
-        match onion::peel(&msg.cell, &self.keypair.secret, &self.host, self.port) {
-            Ok((Some(nh), Some(np), inner)) => {
-                let cell = Message::Onion(Onion { cell: hex::encode(&inner) });
-                for p in self.peer_conns().await {
-                    if p.info.host == nh && p.info.port == np {
-                        let _ = p.send_msg(&cell).await;
-                        return;
-                    }
-                }
-            }
-            Ok((None, _, payload)) => {
-                if let Ok(inner) = serde_json::from_slice::<Message>(&payload) {
-                    if let Message::BoardPost(p) = inner {
-                        self.board.post(&p.channel, &p.text, None);
-                    }
-                }
-            }
-            Ok(_) => {} // partial Some/None — malformed cell, discard
-            Err(e) => debug!("onion peel: {}", e),
-        }
-    }
-
     // ── Circuit cell dispatch ─────────────────────────────────────────
 
     /// Send a 512-byte cell to a specific peer by its node_id. Used
@@ -163,7 +138,7 @@ impl PhiNode {
 
                 let mut mgr = self.circuits.write().await;
                 // Check: is this circuit one we originated directly?
-                if mgr.origins.contains_key(&cell.circ_id) {
+                if mgr.origin_on(cell.circ_id, &from_peer) {
                     if let Err(e) = mgr.handle_created(cell.circ_id, &reply) {
                         debug!("handle_created (origin): {}", e);
                     }
@@ -172,8 +147,9 @@ impl PhiNode {
                 // Otherwise: maybe we're extending on behalf of a client.
                 match mgr.handle_created_from_next(from_peer, cell.circ_id, &reply) {
                     Ok((prev_peer, bytes)) => {
+                        let queued = mgr.send_cell(&prev_peer, &bytes);
                         drop(mgr);
-                        let _ = self.send_circuit_cell(&prev_peer, &bytes).await;
+                        if !queued { let _ = self.send_circuit_cell(&prev_peer, &bytes).await; }
                     }
                     Err(e) => debug!("handle_created_from_next: {}", e),
                 }
@@ -184,7 +160,7 @@ impl PhiNode {
                 // from next hop. Disambiguate by which table the
                 // circuit is in.
                 let mgr_read = self.circuits.read().await;
-                let is_origin   = mgr_read.origins.contains_key(&cell.circ_id);
+                let is_origin   = mgr_read.origin_on(cell.circ_id, &from_peer);
                 let is_relay_fw = mgr_read.relays.contains_key(&(from_peer, cell.circ_id));
                 let is_relay_bw = mgr_read.relay_by_next
                     .contains_key(&(from_peer, cell.circ_id));
@@ -206,7 +182,18 @@ impl PhiNode {
                             match rc.command {
                                 // HS side: intro relay confirmed our ESTABLISH_INTRO
                                 RelayCommand::IntroEstablished => {
+                                    drop(mgr);
                                     debug!("intro point confirmed on circ {:?}", cell.circ_id);
+                                    if let Some(tx) = self.intro_waiters.write().await
+                                        .remove(&cell.circ_id)
+                                    {
+                                        let _ = tx.send(());
+                                    }
+                                }
+                                // A directory answering on our circuit.
+                                RelayCommand::HsDescStored | RelayCommand::HsDescData => {
+                                    drop(mgr);
+                                    self.hsdir_reply_chunk(cell.circ_id, &rc.data).await;
                                 }
                                 // Client side: RP confirmed our ESTABLISH_RENDEZVOUS
                                 RelayCommand::RendezvousEstablished => {
@@ -230,6 +217,10 @@ impl PhiNode {
                                 // Stream-layer cells: route to the per-circuit
                                 // StreamMux. Each stream_id within a circuit
                                 // identifies one application-level connection.
+                                RelayCommand::Resolved => {
+                                    drop(mgr);
+                                    self.deliver_resolved(cell.circ_id, rc.stream_id, &rc.data);
+                                }
                                 RelayCommand::Connected => {
                                     let streams = mgr.origins.get(&cell.circ_id)
                                         .map(|c| Arc::clone(&c.streams));
@@ -293,18 +284,15 @@ impl PhiNode {
                                         .unwrap_or(false);
                                     drop(mgr);
                                     if let Some(m) = streams {
-                                        // Per-stream delivery and
-                                        // SENDME emission.
-                                        let result = m.with_stream(rc.stream_id, |s| {
+                                        // Deliver to the stream's reader. The
+                                        // stream SENDME is sent by the reader
+                                        // once it has consumed the cells
+                                        // (ExitStreamReader), not here: acking
+                                        // on arrival let the exit keep sending
+                                        // into a full buffer.
+                                        let _ = m.with_stream(rc.stream_id, |s| {
                                             s.on_data(&rc.data)
                                         }).await;
-                                        if let Some(Ok(true)) = result {
-                                            let _ = self.send_origin_relay(
-                                                cell.circ_id,
-                                                RelayCommand::SendMe,
-                                                Vec::new(),
-                                            ).await;
-                                        }
                                     }
                                     // Circuit-level SENDME. Uses
                                     // stream_id = 0 as the
@@ -312,12 +300,20 @@ impl PhiNode {
                                     // (which is what send_origin_relay
                                     // stamps by default).
                                     if circ_sendme_due {
+                                        // Echo the digest of the cell that
+                                        // completed the window (prop 289).
                                         let _ = self.send_origin_relay(
                                             cell.circ_id,
                                             RelayCommand::SendMe,
-                                            Vec::new(),
+                                            crate::circuit_mgr::SendmeAuth::body(rc.digest),
                                         ).await;
                                     }
+                                }
+                                RelayCommand::SendMe if _hop == usize::MAX => {
+                                    // End to end on a rendezvous circuit: the
+                                    // other side read a batch of a stream.
+                                    drop(mgr);
+                                    self.hs_stream_sendme(cell.circ_id).await;
                                 }
                                 RelayCommand::SendMe => {
                                     // stream_id == 0 is a circuit-
@@ -329,7 +325,11 @@ impl PhiNode {
                                         if let Some(oc) = mgr.origins
                                             .get_mut(&cell.circ_id)
                                         {
-                                            oc.on_circ_sendme();
+                                            if oc.sendme_auth.check(&rc.data) {
+                                                oc.on_circ_sendme();
+                                            } else {
+                                                debug!("circuit SENDME doesn't match a cell we sent — ignored");
+                                            }
                                         }
                                         drop(mgr);
                                     } else {
@@ -399,8 +399,9 @@ impl PhiNode {
                     if let Some((prev_peer, bytes)) = mgr.handle_backward_relay(
                         from_peer, cell.circ_id, cell.clone()
                     ) {
+                        let queued = mgr.send_cell(&prev_peer, &bytes);
                         drop(mgr);
-                        let _ = self.send_circuit_cell(&prev_peer, &bytes).await;
+                        if !queued { let _ = self.send_circuit_cell(&prev_peer, &bytes).await; }
                     }
                     return;
                 }
@@ -419,9 +420,7 @@ impl PhiNode {
                                         Ok((ls, _)) => ls,
                                         Err(e) => { debug!("parse extend2: {}", e); return; }
                                     };
-                                    let next_cid = CircuitId(
-                                        rand_u32() | 0x8000_0000
-                                    );
+                                    let next_cid = mgr.free_circ_id_on(&next.node_id);
                                     match mgr.begin_extend(
                                         from_peer, cell.circ_id,
                                         next.node_id, next_cid, &relay.data,
@@ -445,6 +444,11 @@ impl PhiNode {
                                             let linked = self.peers.read().await
                                                 .contains_key(&next.node_id);
                                             if !linked {
+                                                if let Err(e) = self.extend_target_allowed(&next).await {
+                                                    warn!("extend: refusing to dial {}:{}: {} \
+                                                           — dropping", next.host, next.port, e);
+                                                    return;
+                                                }
                                                 let host = next.host.clone();
                                                 let port = next.port;
                                                 // connect_boxed, not connect:
@@ -490,6 +494,17 @@ impl PhiNode {
                                         }
                                         Err(e) => debug!("establish_intro: {}", e),
                                     }
+                                }
+
+                                // A service publishing, or a client fetching,
+                                // a descriptor with us as the directory.
+                                RelayCommand::HsDescStore => {
+                                    drop(mgr);
+                                    self.hsdir_store_chunk(from_peer, cell.circ_id, &relay.data).await;
+                                }
+                                RelayCommand::HsDescFetch => {
+                                    drop(mgr);
+                                    self.hsdir_fetch(from_peer, cell.circ_id, &relay.data).await;
                                 }
 
                                 // Client is asking us (as an RP) to hold their
@@ -591,6 +606,14 @@ impl PhiNode {
                                 // stream in the relay-circuit mux, and
                                 // kick off a forwarding task that pumps
                                 // bytes between TCP and circuit.
+                                RelayCommand::Resolve => {
+                                    drop(mgr);
+                                    self.handle_exit_resolve(
+                                        from_peer, cell.circ_id,
+                                        relay.stream_id, &relay.data,
+                                    ).await;
+                                }
+
                                 RelayCommand::Begin => {
                                     drop(mgr);
                                     Arc::clone(&self).handle_exit_begin(
@@ -608,6 +631,7 @@ impl PhiNode {
                                         from_peer, cell.circ_id,
                                         relay.stream_id,
                                         &relay.data,
+                                        relay.digest,
                                     ).await;
                                 }
 
@@ -626,6 +650,7 @@ impl PhiNode {
                                     self.handle_exit_sendme(
                                         from_peer, cell.circ_id,
                                         relay.stream_id,
+                                        &relay.data,
                                     ).await;
                                 }
 
@@ -641,8 +666,9 @@ impl PhiNode {
                             }
                         }
                         RelayAction::Forward(next_peer, bytes) => {
+                            let queued = mgr.send_cell(&next_peer, &bytes);
                             drop(mgr);
-                            let _ = self.send_circuit_cell(&next_peer, &bytes).await;
+                            if !queued { let _ = self.send_circuit_cell(&next_peer, &bytes).await; }
                         }
                         RelayAction::Drop => {}
                     }
@@ -781,10 +807,10 @@ impl PhiNode {
         onion_encrypt_backward(&mut rc.hop, &mut payload);
         let prev_peer    = rc.prev_peer;
         let prev_cid     = rc.prev_circ_id;
+        let bytes = Cell { circ_id: prev_cid, command: CellCommand::Relay, payload }.to_bytes();
+        let queued = mgr.send_cell(&prev_peer, &bytes);
         drop(mgr);
-
-        let out_cell = Cell { circ_id: prev_cid, command: CellCommand::Relay, payload };
-        let _ = self.send_circuit_cell(&prev_peer, &out_cell.to_bytes()).await;
+        if !queued { let _ = self.send_circuit_cell(&prev_peer, &bytes).await; }
     }
 
     /// Internal: same as send_backward_relay but preserves a stream_id
@@ -813,14 +839,15 @@ impl PhiNode {
 
         let mut relay = relay;
         relay.stamp_digest(&mut rc.hop.backward_digest);
+        rc.sendme_auth.note_sent(relay.command, relay.digest);
         let mut payload = relay.to_payload();
         onion_encrypt_backward(&mut rc.hop, &mut payload);
         let prev_peer = rc.prev_peer;
         let prev_cid  = rc.prev_circ_id;
+        let bytes = Cell { circ_id: prev_cid, command: CellCommand::Relay, payload }.to_bytes();
+        let queued = mgr.send_cell(&prev_peer, &bytes);
         drop(mgr);
-
-        let out = Cell { circ_id: prev_cid, command: CellCommand::Relay, payload };
-        let _ = self.send_circuit_cell(&prev_peer, &out.to_bytes()).await;
+        if !queued { let _ = self.send_circuit_cell(&prev_peer, &bytes).await; }
     }
 
     // ── Exit-side stream handlers ─────────────────────────────────────
@@ -885,10 +912,31 @@ impl PhiNode {
             return;
         }
 
+        // Resolve and apply the policy to every address *before* connecting,
+        // so nothing reaches a refused address (or this relay itself).
+        let own: Vec<std::net::IpAddr> = self.host.parse().into_iter()
+            .filter(|ip: &std::net::IpAddr| !ip.is_unspecified())
+            .collect();
+        let policy = self.exit_policy.read().unwrap().clone();
+        let addrs = match policy.resolve_allowed(&target, &own).await {
+            Ok(a) => a,
+            Err(crate::exit_policy::ExitRefusal::Policy) => {
+                debug!("exit policy rejected after resolve: {}", target);
+                self.send_exit_end(from_peer, cid, stream_id,
+                    crate::stream::EndReason::ExitPolicy).await;
+                return;
+            }
+            Err(crate::exit_policy::ExitRefusal::Unresolvable) => {
+                self.send_exit_end(from_peer, cid, stream_id,
+                    crate::stream::EndReason::Unreachable).await;
+                return;
+            }
+        };
+
         // Try to connect
         let tcp = match tokio::time::timeout(
             Duration::from_secs(15),
-            tokio::net::TcpStream::connect(&target),
+            tokio::net::TcpStream::connect(&addrs[..]),
         ).await {
             Ok(Ok(t))  => t,
             Ok(Err(e)) => {
@@ -973,6 +1021,20 @@ impl PhiNode {
                 // a slot frees up. This means a slow client can
                 // backpressure the exit's TCP reads, which is exactly
                 // what flow control should do.
+                // The stream's own window first: the client acknowledges
+                // what its application has read, so a slow reader holds
+                // the exit back instead of overflowing its buffer.
+                loop {
+                    match streams.with_stream(stream_id, |s| s.try_consume_window()).await {
+                        Some(Ok(())) => break,
+                        Some(Err(_)) => tokio::time::sleep(
+                            std::time::Duration::from_millis(10)).await,
+                        None => {
+                            node.exit_writers.write().await.remove(&(cid, stream_id));
+                            return;
+                        }
+                    }
+                }
                 loop {
                     let ok = {
                         let mut mgr = node.circuits.write().await;
@@ -1118,6 +1180,7 @@ impl PhiNode {
         cid: crate::circuit::CircuitId,
         stream_id: u16,
         data: &[u8],
+        digest: u32,
     ) {
         use tokio::io::AsyncWriteExt;
         let writer = self.exit_writers.read().await
@@ -1126,6 +1189,24 @@ impl PhiNode {
             let mut w = w.lock().await;
             if let Err(e) = w.write_all(data).await {
                 debug!("exit data: write: {}", e);
+            } else {
+                drop(w);
+                // Acknowledge cells once they've reached the socket, so the
+                // client's stream window refills (tor-spec §7.4). Without
+                // this a client stopped after one window of upload.
+                let streams = {
+                    let mgr = self.circuits.read().await;
+                    mgr.relays.get(&(from_peer, cid)).map(|rc| Arc::clone(&rc.exit_streams))
+                };
+                let due = match streams {
+                    Some(m) => m.with_stream(stream_id, |s| s.note_delivered()).await.unwrap_or(false),
+                    None => false,
+                };
+                if due {
+                    self.send_backward_relay_stream(
+                        from_peer, cid, crate::circuit::RelayCommand::SendMe,
+                        stream_id, Vec::new()).await;
+                }
             }
         }
 
@@ -1147,11 +1228,12 @@ impl PhiNode {
         };
         if circ_sendme_due {
             // stream_id = 0 → circuit-level SENDME
+            // Echo the digest of the cell that completed the window.
             self.send_backward_relay_stream(
                 from_peer, cid,
                 crate::circuit::RelayCommand::SendMe,
                 0,              // stream_id = 0 for circuit-level
-                Vec::new(),
+                crate::circuit_mgr::SendmeAuth::body(digest),
             ).await;
         }
     }
@@ -1180,14 +1262,20 @@ impl PhiNode {
         from_peer: [u8; 32],
         cid: crate::circuit::CircuitId,
         stream_id: u16,
+        body: &[u8],
     ) {
         // stream_id = 0 is a circuit-level SENDME, refilling the
-        // relay circuit's backward (exit→client) window. stream_id
-        // != 0 refills the stream's own window.
+        // relay circuit's backward (exit→client) window, but only if it
+        // echoes the digest of a cell we sent. stream_id != 0 refills
+        // the stream's own window.
         if stream_id == 0 {
             let mut mgr = self.circuits.write().await;
             if let Some(rc) = mgr.relays.get_mut(&(from_peer, cid)) {
-                rc.on_circ_sendme();
+                if rc.sendme_auth.check(body) {
+                    rc.on_circ_sendme();
+                } else {
+                    debug!("exit: circuit SENDME doesn't match a cell we sent — ignored");
+                }
             }
         } else {
             let streams = {
@@ -1255,9 +1343,22 @@ impl PhiNode {
             Err(e) => { debug!("introduce2 decode: {}", e); return; }
         };
 
-        // HS static keys = the node's connection-level identity keys.
-        let hs_b_sec = self.keypair.secret.clone();
-        let hs_b_pub = self.keypair.public_bytes();
+        // The client encrypted to the key the descriptor advertised as
+        // `intro_pub`, which is also the auth key it named. For a service
+        // introduced at a relay that is the service's own introduction key.
+        // Descriptors published before intro relays existed advertised this
+        // node's static key instead; answer those too so clients holding one
+        // aren't cut off mid-epoch.
+        let (hs_b_sec, hs_b_pub) = match self.hs_intro_keys(&intro.auth_key_pub).await {
+            Some(k) => k,
+            None if intro.auth_key_pub == self.keypair.public_bytes() =>
+                (self.keypair.secret.clone(), self.keypair.public_bytes()),
+            None => {
+                debug!("introduce2: no service here owns intro key {}",
+                       hex::encode(&intro.auth_key_pub[..6]));
+                return;
+            }
+        };
 
         let plain = match intro.open_at_hs(&hs_b_sec, &hs_b_pub) {
             Ok(p) => p,
@@ -1273,21 +1374,96 @@ impl PhiNode {
 
         let intent = HsRendezvousIntent {
             rp_node_id: plain.rp_node_id,
-            rp_host:    plain.rp_host,
-            rp_port:    plain.rp_port,
             cookie:     plain.cookie,
             server_y:   y_pub,
             auth,
             e2e_keys,
         };
 
-        // Cap the queue so an adversarial intro relay can't flood us.
+        // Order by the work the client proved against our descriptor's seed
+        // (prop 327): under flood, requests that paid more go first, and a
+        // full queue only admits a request that outbids the cheapest one.
+        // The seed names the service: each one draws its own, so a solution
+        // scores only against the service whose descriptor carried it. That
+        // also covers descriptors that still name this node's static key.
+        let effort = match &plain.pow {
+            Some(sol) => self.hs_pow_effort(sol).await,
+            None => 0,
+        };
+        self.hs_last_intro_effort.store(effort, Ordering::Relaxed);
         let mut q = self.hs_pending_rendezvous.write().await;
-        if q.len() >= 64 {
-            debug!("HS: rendezvous queue full, dropping intent");
-            return;
+        if !super::enqueue_by_effort(&mut q, effort, intent, super::HS_PENDING_CAP) {
+            debug!("HS: rendezvous queue full of higher-effort requests, dropping intent");
         }
-        q.push_back(intent);
+        // Ask for work while the queue is mostly full: one above the
+        // cheapest request held, and nothing once it drains. The queue is
+        // shared by every service on this node, so the ask is too. The next
+        // descriptor each service publishes carries it.
+        let want = if q.len() * 4 >= super::HS_PENDING_CAP * 3 {
+            Some(q.back().map(|(e, _)| e.saturating_add(1))
+                .unwrap_or(0).max(crate::pow_effort::DEFAULT_EFFORT))
+        } else if q.len() * 4 <= super::HS_PENDING_CAP { Some(0) } else { None };
+        drop(q);
+        if let Some(want) = want {
+            for id in self.hs_mgr.list().await {
+                if let Some(s) = self.hs_mgr.get(&id).await {
+                    s.pow_suggested.store(want, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Path for a service-side rendezvous circuit: two hops drawn from the
+    /// consensus (neither this node nor the RP), then the RP.
+    ///
+    /// The RP's address and ntor key come from the signed consensus, not
+    /// from the client's INTRODUCE2 or the peer table: an RP that isn't a
+    /// listed relay is refused, so a client can't point the service at an
+    /// arbitrary host.
+    pub(super) async fn hs_rendezvous_path(
+        &self,
+        rp_node_id: &[u8; 32],
+    ) -> Result<Vec<crate::circuit::LinkSpec>> {
+        let consensus = match self.cached_consensus.read().await.clone() {
+            Some(c) => c,
+            None => self.hs_consensus.read().await.clone().ok_or_else(|| Error::Handshake(
+                "no consensus to build a rendezvous path from".into()))?,
+        };
+        self.path_to_relay(&consensus, rp_node_id).await
+    }
+
+    /// Guard, middle (the build adds a vanguard there for HS circuits), and
+    /// `rp_node_id` last. The target must be listed in `consensus`; its
+    /// address and key come from there, never from whoever named it.
+    pub(super) async fn path_to_relay(
+        &self,
+        consensus: &crate::directory::ConsensusDocument,
+        rp_node_id: &[u8; 32],
+    ) -> Result<Vec<crate::circuit::LinkSpec>> {
+        let consensus = consensus.clone();
+        let rp_hex = hex::encode(rp_node_id);
+        let rp = consensus.peers.iter().find(|p| p.node_id_hex == rp_hex)
+            .ok_or_else(|| Error::Handshake(format!(
+                "rendezvous point {}… is not a consensus relay", &rp_hex[..12])))?;
+        let rp_key: [u8; 32] = hex::decode(&rp.static_pub_hex).ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| Error::Handshake("rendezvous point has a malformed key".into()))?;
+        let rp_spec = crate::circuit::LinkSpec {
+            host: rp.host.clone(), port: rp.port, node_id: *rp_node_id, static_pub: rp_key,
+        };
+        let guard = self.entry_guard(&consensus, &[rp_hex.clone()]).await?;
+        let excluded = [hex::encode(self.node_id()), rp_hex];
+        let path = {
+            let mut rng = OsRng;
+            crate::path_select::select_path(&mut rng, &consensus, &excluded, Some(&guard))
+                .map_err(|crate::path_select::PathError::InsufficientRelays(s)|
+                    Error::Handshake(format!("rendezvous path: {s}")))?
+        };
+        let mut specs = path.to_link_specs()
+            .map_err(|e| Error::Handshake(format!("rendezvous path: {e:?}")))?;
+        specs.truncate(2);
+        specs.push(rp_spec);
+        Ok(specs)
     }
 
     /// Background loop: drain the HS pending-rendezvous queue. For
@@ -1307,77 +1483,35 @@ impl PhiNode {
         loop {
             let intent = {
                 let mut q = self.hs_pending_rendezvous.write().await;
-                q.pop_front()
+                q.pop_front().map(|(_, i)| i)
             };
             let Some(intent) = intent else {
                 time::sleep(Duration::from_secs(1)).await;
                 continue;
             };
 
-            let rp_connected = self.peers.read().await
-                .contains_key(&intent.rp_node_id);
-            if !rp_connected {
-                // Try to open a connection to the RP. In production this
-                // would go through a circuit; here we need a direct
-                // control-plane link so we can originate a 1-hop circuit.
-                let node = Arc::clone(&self);
-                let host = intent.rp_host.clone();
-                let port = intent.rp_port;
-                if let Err(e) = node.connect(&host, port).await {
-                    debug!("hs drain: connect RP {}:{}: {}", host, port, e);
-                    time::sleep(Duration::from_millis(500)).await;
+            // A full service-side circuit (guard, layer-2 vanguard, RP), as
+            // for intro circuits. The RP is the client's choice, so the
+            // service must never dial it directly or reach it in one hop:
+            // either would hand any client that runs its own RP the
+            // service's address.
+            let rp_path = match self.hs_rendezvous_path(&intent.rp_node_id).await {
+                Ok(p) => p,
+                Err(e) => {
+                    debug!("hs drain: rendezvous path: {}", e);
                     continue;
                 }
-                // Wait a beat for handshake to complete
-                time::sleep(Duration::from_millis(500)).await;
-                if !self.peers.read().await.contains_key(&intent.rp_node_id) {
-                    debug!("hs drain: RP connection didn't register");
-                    continue;
-                }
-            }
-
-            // Build a 1-hop circuit to the RP. (3-hop path selection
-            // via consensus is future work.) We need the RP's x25519
-            // static public key to form the ntor handshake; look it
-            // up in the peer table.
-            let rp_static_pub: [u8; 32] = {
-                let peers = self.peers.read().await;
-                let Some(peer) = peers.get(&intent.rp_node_id) else {
-                    debug!("hs drain: RP peer vanished");
-                    continue;
-                };
-                match hex::decode(&peer.info.static_pub)
-                    .ok()
-                    .and_then(|v| v.try_into().ok())
-                {
-                    Some(b) => b,
-                    None => {
-                        debug!("hs drain: RP static_pub invalid");
-                        continue;
-                    }
-                }
-            };
-            let rp_link = crate::circuit::LinkSpec {
-                host:       intent.rp_host.clone(),
-                port:       intent.rp_port,
-                node_id:    intent.rp_node_id,
-                static_pub: rp_static_pub,
             };
             let node = Arc::clone(&self);
-            // HS-side rendezvous circuit. We use `build_hs_circuit`
-            // even though it's currently a 1-hop circuit (HS → RP) —
-            // for 1-hop paths the function falls through to regular
-            // `build_circuit`, but if the design ever evolves to
-            // include intermediate hops between HS and RP (e.g. for
-            // additional anonymity), vanguards will kick in
-            // automatically. Padding scheduler is also installed on
-            // every HS-side circuit at the operator-configured rate
-            // (or NoPadding if not configured).
+            // HS-side rendezvous circuit; `build_hs_circuit` puts a
+            // layer-2 vanguard at hop 2. Padding scheduler is also
+            // installed on every HS-side circuit at the operator-configured
+            // rate (or NoPadding if not configured).
             let scheduler: Arc<dyn crate::padding::PaddingScheduler> =
                 self.hs_padding_scheduler.read().await.clone()
                     .unwrap_or_else(|| Arc::new(crate::padding::NoPadding));
             let rp_cid = match Arc::clone(&node)
-                .build_hs_circuit(vec![rp_link]).await
+                .build_hs_circuit(rp_path).await
             {
                 Ok(c) => {
                     // Install the padding scheduler now that the
@@ -1469,10 +1603,11 @@ impl PhiNode {
         for i in (0..=target_hop).rev() {
             crate::circuit::onion_encrypt_forward(&mut oc.hops[i], &mut payload);
         }
+        // Queue under the manager lock: see CellSink.
+        let bytes = Cell { circ_id: cid, command: CellCommand::Relay, payload }.to_bytes();
+        let queued = mgr.send_cell(&guard_peer, &bytes);
         drop(mgr);
-
-        let cell = Cell { circ_id: cid, command: CellCommand::Relay, payload };
-        self.send_circuit_cell(&guard_peer, &cell.to_bytes()).await?;
+        if !queued { self.send_circuit_cell(&guard_peer, &bytes).await?; }
 
         Ok((id, rx, ready))
     }
@@ -1511,11 +1646,17 @@ impl PhiNode {
             // congested, not just this stream, so all sibling streams
             // are equally blocked. This prevents one greedy stream
             // from monopolizing the circuit's downstream capacity.
-            {
+            let circ = {
                 let mut mgr = self.circuits.write().await;
                 let oc = mgr.origins.get_mut(&cid)
                     .ok_or_else(|| Error::Handshake("stream_write: circuit gone".into()))?;
-                oc.try_consume_circ_window()?;
+                oc.try_consume_circ_window()
+            };
+            if let Err(e) = circ {
+                // Nothing was sent, so the stream slot goes back; a caller
+                // that retries must not lose window to the attempt.
+                streams.with_stream(stream_id, |s| s.refund_window()).await;
+                return Err(e);
             }
 
             self.send_stream_relay(cid, stream_id, RelayCommand::Data, chunk.to_vec()).await?;
@@ -1569,14 +1710,16 @@ impl PhiNode {
 
         let oc = mgr.origins.get_mut(&cid).unwrap();
         relay.stamp_digest(&mut oc.hops[target_hop].forward_digest);
+        oc.sendme_auth.note_sent(relay.command, relay.digest);
         let mut payload = relay.to_payload();
         for i in (0..=target_hop).rev() {
             onion_encrypt_forward(&mut oc.hops[i], &mut payload);
         }
+        // Queue under the manager lock: see CellSink.
+        let bytes = Cell { circ_id: cid, command: CellCommand::Relay, payload }.to_bytes();
+        let queued = mgr.send_cell(&guard_peer, &bytes);
         drop(mgr);
-
-        let cell = Cell { circ_id: cid, command: CellCommand::Relay, payload };
-        self.send_circuit_cell(&guard_peer, &cell.to_bytes()).await
+        if queued { Ok(()) } else { self.send_circuit_cell(&guard_peer, &bytes).await }
     }
 
     /// Send an application-level relay cell along an origin circuit.
@@ -1603,10 +1746,11 @@ impl PhiNode {
             let oc = mgr.origins.get_mut(&cid).unwrap();
             oc.encrypt_outbound(hops_len - 1, relay)?
         };
+        // Queue under the manager lock: see CellSink.
+        let bytes = Cell { circ_id: cid, command: CellCommand::Relay, payload }.to_bytes();
+        let queued = mgr.send_cell(&guard_peer, &bytes);
         drop(mgr);
-
-        let cell = Cell { circ_id: cid, command: CellCommand::Relay, payload };
-        self.send_circuit_cell(&guard_peer, &cell.to_bytes()).await
+        if queued { Ok(()) } else { self.send_circuit_cell(&guard_peer, &bytes).await }
     }
 
     /// Client side: we received RENDEZVOUS2 on our RP circuit. Match

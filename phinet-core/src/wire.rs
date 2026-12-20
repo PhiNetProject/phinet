@@ -242,7 +242,6 @@ pub enum Message {
     BoardFetch(BoardFetch),
     BoardPosts(BoardPosts),
     Padding(Padding),
-    CertRotate(CertRotate),
 }
 
 // ── Handshake ─────────────────────────────────────────────────────────
@@ -303,6 +302,10 @@ pub struct Handshake {
     /// Static X25519 public key for onion routing (hex)
     pub static_pub:    String,
     pub listen_port:   u16,
+    /// Ed25519 identity public key (hex). The node id is its hash.
+    pub identity_pub:  String,
+    /// Identity signature over the link transcript (hex); see `identity`.
+    pub link_sig:      String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +317,10 @@ pub struct HandshakeAck {
     pub mlkem_ct:      String,
     pub static_pub:    String,
     pub listen_port:   u16,
+    /// Ed25519 identity public key (hex). The node id is its hash.
+    pub identity_pub:  String,
+    /// Identity signature over the link transcript (hex); see `identity`.
+    pub link_sig:      String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -459,26 +466,53 @@ pub struct HsDescriptor {
     /// signature though, so an HSDir can't tamper with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_auth: Option<crate::client_auth::ClientAuthBlock>,
+    /// Proof-of-work parameters for introductions (prop 327): the seed
+    /// clients solve against and the effort the service currently asks
+    /// for. `None` or effort 0 means no work is needed. Covered by the
+    /// signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pow: Option<crate::pow_effort::PowParams>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HsRegister {
-    pub descriptor: HsDescriptor,
+    pub descriptor: SealedHsDescriptor,
+}
+
+/// A descriptor as directories see it (rend-spec-v3 §2.4-2.5): indexed
+/// and signed by the service's blinded key for `epoch`, with the
+/// descriptor itself encrypted under a key derived from the service's
+/// identity key. A directory can check the signature and store it, but
+/// can't read it or tell which service it belongs to. See `hs_desc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SealedHsDescriptor {
+    /// Hex, 32 bytes: the blinded public key, the lookup index.
+    pub blinded_pub: String,
+    pub epoch:       u64,
+    /// Hex: 12-byte nonce ‖ ChaCha20-Poly1305 ciphertext of the
+    /// JSON-encoded inner `HsDescriptor`.
+    pub body:        String,
+    /// Hex, 64 bytes: Ed25519 signature by the blinded key.
+    pub sig:         String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HsLookup {
     pub req_id:           String,
-    pub hs_id:            String,
+    /// Hex blinded key of the descriptor wanted. Directories never learn
+    /// the address.
+    pub blinded_pub:      String,
     pub puzzle_solution:  Option<IntroPuzzleSolution>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HsFound {
-    pub req_id:     String,
-    pub hs_id:      String,
-    pub descriptor: Option<HsDescriptor>,
-    pub puzzle:     Option<IntroPuzzle>,
+    pub req_id:      String,
+    pub blinded_pub: String,
+    pub descriptor:  Option<SealedHsDescriptor>,
+    /// Always `None` now: answering with a puzzle told the asker that
+    /// this directory was the service itself.
+    pub puzzle:      Option<IntroPuzzle>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -533,34 +567,6 @@ pub struct Padding {
     pub data: String, // hex-encoded random bytes
 }
 
-/// Announced when a node rotates its cert. The new cert identifies a
-/// fresh node_id; continuity with the old identity is proven by
-/// `link_sig`, an HMAC keyed by a secret derived from the old cert's
-/// connection-session key. A receiving peer who already had an open
-/// session with the old node_id verifies link_sig before replacing
-/// its routing-table entry, so an attacker cannot hijack a peer by
-/// broadcasting a forged CertRotate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CertRotate {
-    /// Previous node_id, hex-encoded. Receiver uses this to look up
-    /// which session's HMAC-salt to verify `link_sig` against.
-    pub old_node_id: String,
-    /// New node_id, hex-encoded. Derived from the new cert.
-    pub new_node_id: String,
-    /// The new cert's public fields in JSON (serialized `PhiCert`).
-    /// Receiver verifies the math before trusting anything else.
-    pub new_cert_json: String,
-    /// Monotonic sequence number. Must strictly increase per old_node_id
-    /// to prevent replay of an older rotation announcement.
-    pub seq: u64,
-    /// Unix timestamp of rotation (sanity only, not security-critical).
-    pub ts: u64,
-    /// Hex-encoded 32-byte HMAC-SHA256 over
-    ///   (old_node_id || new_node_id || new_cert_json || seq || ts)
-    /// keyed by a value derived from the session key shared with the
-    /// peer. See node.rs `build_cert_rotate` / `verify_cert_rotate`.
-    pub link_sig: String,
-}
 
 // ── Tests ─────────────────────────────────────────────────────────────
 

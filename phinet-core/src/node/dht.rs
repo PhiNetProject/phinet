@@ -97,44 +97,95 @@ impl PhiNode {
     // ── Hidden services ───────────────────────────────────────────────
 
     pub(super) async fn handle_hs_lookup(&self, msg: HsLookup, src: &Arc<PeerConn>) {
-        let descriptor = self.dht.get_hs(&msg.hs_id);
-        info!("hs lookup request {}: have_descriptor={}",
-              &msg.hs_id[..12.min(msg.hs_id.len())], descriptor.is_some());
-        let puzzle = if let Some(hs) = self.hs_mgr.get(&msg.hs_id).await {
-            Some(hs.issue_puzzle())
-        } else { None };
+        let descriptor = self.dht.get_hs(&msg.blinded_pub);
+        debug!("hs lookup request {}: have_descriptor={}",
+               &msg.blinded_pub[..12.min(msg.blinded_pub.len())], descriptor.is_some());
         let _ = src.send_msg(&Message::HsFound(HsFound {
-            req_id: msg.req_id, hs_id: msg.hs_id, descriptor, puzzle,
+            req_id: msg.req_id, blinded_pub: msg.blinded_pub, descriptor, puzzle: None,
         })).await;
     }
 
-    /// Client side: a peer answered our HsLookup. Cache any descriptor it
-    /// carried and wake the waiting `lookup_hs_descriptor` call.
+    /// Client side: a peer answered our HsLookup. Cache a descriptor that
+    /// is the one asked for and checks out, and wake the waiting lookup.
     pub(super) async fn handle_hs_found(&self, msg: HsFound) {
-        info!("hs found {}: has_descriptor={}",
-              &msg.hs_id[..12.min(msg.hs_id.len())], msg.descriptor.is_some());
         // Only a descriptor-bearing answer resolves the lookup. Peers that
         // don't have it reply with `None`; ignore those so they can't
-        // preempt a peer that does (or the timeout).
-        if let Some(desc) = msg.descriptor {
-            self.dht.put_hs(&desc);
-            if let Some(tx) = self.hs_lookup_waiters.write().await.remove(&msg.req_id) {
-                let _ = tx.send(Some(desc));
-            }
+        // preempt a peer that does (or the timeout). A descriptor for some
+        // other index, or one that doesn't verify, is ignored too, so a
+        // directory can't plant entries in our cache.
+        let Some(desc) = msg.descriptor else { return };
+        if desc.blinded_pub != msg.blinded_pub
+            || crate::hs_desc::verify_sealed(&desc).is_err() {
+            debug!("hs found: ignoring a descriptor that doesn't check out");
+            return;
+        }
+        self.dht.put_hs(&desc);
+        if let Some(tx) = self.hs_lookup_waiters.write().await.remove(&msg.req_id) {
+            let _ = tx.send(Some(desc));
         }
     }
 
-    /// Actively resolve an HS descriptor from the network. Checks the local
-    /// DHT cache first; on a miss, broadcasts an HsLookup to all connected
-    /// peers and awaits the first HsFound that carries a descriptor (up to
-    /// `timeout`). The result is cached, so subsequent fetches are local.
-    pub async fn lookup_hs_descriptor(&self, hs_id: &str)
+    /// Resolve a service's descriptor from its address. The address holds
+    /// the service's identity key, from which the period's blinded key (the
+    /// only thing directories are asked for) and the decryption key follow.
+    /// Tries this period's index, then the previous one, which covers a
+    /// service that hasn't republished since the period turned and a small
+    /// clock difference.
+    pub async fn lookup_hs_descriptor(self: &Arc<Self>, hs_id: &str)
         -> Option<crate::wire::HsDescriptor>
     {
-        // 1. local cache hit — no network needed.
-        if let Some(d) = self.dht.get_hs(hs_id) { return Some(d); }
+        let short = &hs_id[..12.min(hs_id.len())];
+        let Some(pk) = crate::hs_identity::parse_hs_id(hs_id) else {
+            warn!("hs lookup {short}: not a valid .phinet address");
+            return None;
+        };
+        let now = crate::hs_identity::current_epoch();
+        let epochs = [now, now.saturating_sub(1), now + 1];
 
-        // 2. register a waiter, then broadcast the query.
+        // 1. local cache — no network needed.
+        for &e in &epochs {
+            let key = crate::hs_desc::index(&pk, e)?;
+            if let Some(s) = self.dht.get_hs(&key) {
+                match crate::hs_desc::open(&s, &pk) {
+                    Ok(d) => return Some(d),
+                    Err(e) => debug!("hs lookup {short}: cached descriptor unusable: {e}"),
+                }
+            }
+        }
+
+        // 2. ask the directories, this period first, through circuits so
+        //    no directory sees who is asking. Direct links only when there
+        //    is no consensus to build circuits from.
+        for &e in &epochs[..2] {
+            let key = crate::hs_desc::index(&pk, e)?;
+            let got = match self.fetch_sealed_via_circuits(hs_id, &key).await {
+                Some(found) => found,
+                None => {
+                    warn!("hs lookup {short}: no consensus for circuits, asking over direct links");
+                    self.note_direct_hsdir_use();
+                    self.query_hs_index(hs_id, &key).await
+                }
+            };
+            if let Some(s) = got {
+                match crate::hs_desc::open(&s, &pk) {
+                    Ok(d) => {
+                        info!("hs lookup {short}: resolved descriptor");
+                        return Some(d);
+                    }
+                    Err(err) => warn!("hs lookup {short}: descriptor didn't open: {err}"),
+                }
+            }
+        }
+        warn!("hs lookup {short}: no descriptor from any peer (timeout/miss)");
+        None
+    }
+
+    /// Ask the directories responsible for `hs_id` for the sealed
+    /// descriptor at `key`, waiting up to 10 seconds.
+    async fn query_hs_index(&self, hs_id: &str, key: &str)
+        -> Option<crate::wire::SealedHsDescriptor>
+    {
+        let short = &key[..12.min(key.len())];
         let req_id = hex::encode(rand::random::<[u8; 16]>());
         let rx = {
             let (tx, rx) = tokio::sync::oneshot::channel();
@@ -142,17 +193,17 @@ impl PhiNode {
             rx
         };
         // Ask the relays the ring says should have it. Broadcasting instead
-        // wakes the whole network to find one record, and tells every relay
-        // which services are being visited.
+        // wakes the whole network to find one record.
         let responsible = self.responsible_hsdirs_for(hs_id).await;
-        {
+        let targets: Vec<Arc<PeerConn>> = {
             let peers = self.peers.read().await;
             if peers.is_empty() {
-                warn!("hs lookup {}: no peers connected", &hs_id[..12.min(hs_id.len())]);
+                warn!("hs lookup {short}: no peers connected");
+                drop(peers);
                 self.hs_lookup_waiters.write().await.remove(&req_id);
                 return None;
             }
-            let targets: Vec<_> = match &responsible {
+            match &responsible {
                 Some(dirs) if !dirs.is_empty() => {
                     let want: Vec<_> = peers.iter()
                         .filter(|(id, _)| dirs.contains(&hex::encode(id)))
@@ -162,43 +213,34 @@ impl PhiNode {
                     // broadcast that works than a targeted query that reaches
                     // nobody.
                     if want.is_empty() {
-                        debug!("hs lookup {}: not linked to any responsible HSDir, \
-                                asking everyone", &hs_id[..12.min(hs_id.len())]);
+                        debug!("hs lookup {short}: not linked to any responsible HSDir, \
+                                asking everyone");
                         peers.values().map(Arc::clone).collect()
                     } else {
-                        info!("hs lookup {}: asking {} responsible HSDir(s)",
-                              &hs_id[..12.min(hs_id.len())], want.len());
+                        debug!("hs lookup {short}: asking {} responsible HSDir(s)", want.len());
                         want
                     }
                 }
                 _ => {
-                    debug!("hs lookup {}: no consensus ring, asking all {} peer(s)",
-                           &hs_id[..12.min(hs_id.len())], peers.len());
+                    debug!("hs lookup {short}: no consensus ring, asking all {} peer(s)",
+                           peers.len());
                     peers.values().map(Arc::clone).collect()
                 }
-            };
-            for p in targets {
-                let _ = p.send_msg(&Message::HsLookup(HsLookup {
-                    req_id:          req_id.clone(),
-                    hs_id:           hs_id.to_string(),
-                    puzzle_solution: None,
-                })).await;
             }
+        };
+        for p in targets {
+            let _ = p.send_msg(&Message::HsLookup(HsLookup {
+                req_id:          req_id.clone(),
+                blinded_pub:     key.to_string(),
+                puzzle_solution: None,
+            })).await;
         }
 
-        // 3. await the first descriptor-bearing answer (bounded wait).
         let res = time::timeout(Duration::from_secs(10), rx).await;
         self.hs_lookup_waiters.write().await.remove(&req_id);
         match res {
-            Ok(Ok(Some(desc))) => {
-                info!("hs lookup {}: resolved descriptor", &hs_id[..12.min(hs_id.len())]);
-                Some(desc)
-            }
-            _ => {
-                warn!("hs lookup {}: no descriptor from any peer (timeout/miss)",
-                      &hs_id[..12.min(hs_id.len())]);
-                self.dht.get_hs(hs_id) // late arrival may have cached it
-            }
+            Ok(Ok(Some(desc))) => Some(desc),
+            _ => self.dht.get_hs(key), // late arrival may have cached it
         }
     }
 
