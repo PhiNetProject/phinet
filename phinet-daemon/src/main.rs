@@ -31,7 +31,8 @@ struct SavedIdentity {
     /// older builds still load (they get a fresh key, once).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     static_secret: Option<String>,
-    /// Hex Ed25519 secret, for signing this relay's descriptor.
+    /// Hex Ed25519 secret: the node's identity. Its node id is the hash of
+    /// the public half; links and this relay's descriptor are signed with it.
     ///
     /// Separate from the x25519 static key because they do different jobs:
     /// x25519 agrees keys with one peer on one link, Ed25519 signs statements
@@ -39,15 +40,15 @@ struct SavedIdentity {
     /// statement before this existed, which is why `--family` only worked for
     /// operators who also ran an authority.
     ///
-    /// Optional so identities from older builds still load — they mint one
-    /// once. Minting is safe: it doesn't touch the cert, so the node id and
-    /// every consensus entry stay exactly as they were.
+    /// Optional so identity files from older builds still load; they mint
+    /// one once. That changes the node id (it no longer comes from the cert),
+    /// so such a relay needs a new consensus entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     signing_secret: Option<String>,
 }
 
-/// Load or mint the relay's Ed25519 signing key, persisting it alongside the
-/// identity. Returns `None` only if the identity file can't be written.
+/// Load or mint the node's Ed25519 identity key, persisting it in the
+/// identity file. Returns `None` if that file can't be read or written.
 fn load_or_create_signing_key() -> Option<ed25519_dalek::SigningKey> {
     use ed25519_dalek::SigningKey;
     let path = identity_path();
@@ -61,15 +62,14 @@ fn load_or_create_signing_key() -> Option<ed25519_dalek::SigningKey> {
         return Some(SigningKey::from_bytes(&k));
     }
 
-    // First run on this build: mint and save. Doing this once and persisting
-    // it matters — a signing key that changed each restart would invalidate
-    // every pin other relays hold, and they'd read it as impersonation.
+    // First run on this build: mint and save. It must persist: the node id
+    // is this key's hash, so a key that changed each restart would make the
+    // node a stranger to the consensus every time. Refuse to run unsaved.
     let sk = SigningKey::generate(&mut rand::rngs::OsRng);
     saved.signing_secret = Some(hex::encode(sk.to_bytes()));
-    if let Ok(out) = serde_json::to_string_pretty(&saved) {
-        let _ = std::fs::write(&path, out);
-        info!("Minted this relay's descriptor signing key (one-time; node id unchanged)");
-    }
+    let out = serde_json::to_string_pretty(&saved).ok()?;
+    std::fs::write(&path, out).ok()?;
+    info!("Minted this node's identity key (one-time); its node id derives from it");
     Some(sk)
 }
 
@@ -1213,6 +1213,21 @@ async fn dispatch(req: &Req, node: &Arc<PhiNode>) -> Resp {
                     "bw_measure: no helper available (need ≥2 connected peers)"),
             };
 
+            // VALID means the key the consensus lists is the one this relay
+            // proves: its identity signed it in our link handshake, and the
+            // ntor CREATE below only completes with the matching secret. A
+            // consensus entry carrying any other key is not measured.
+            if let Some(c) = node.cached_consensus.read().await.as_ref() {
+                let listed = c.peers.iter()
+                    .find(|p| p.node_id_hex == hex::encode(target_id))
+                    .map(|p| p.static_pub_hex.clone());
+                if let Some(k) = listed {
+                    if k != target_peer.static_pub {
+                        return Resp::err("bw_measure: the consensus lists a different \
+                                          static key than this relay proves");
+                    }
+                }
+            }
             let target_pub = match hex::decode(&target_peer.static_pub) {
                 Ok(v) if v.len() == 32 => {
                     let mut a = [0u8; 32]; a.copy_from_slice(&v); a
@@ -1854,9 +1869,13 @@ async fn main() -> Result<()> {
         .init();
 
     let (cert, keypair) = load_or_create(cert_bits, reset)?;
+    // The Ed25519 key is this node's identity: its node id is the key's hash,
+    // and links and descriptors are signed with it.
+    let identity = load_or_create_signing_key()
+        .context("could not load or save the node's identity key")?;
     let _ = COOKIE.set(load_or_create_cookie()?);
     let store = Arc::new(SiteStore::new());
-    let mut node  = PhiNode::new_with_keypair(&host, port, cert, store, keypair);
+    let mut node  = PhiNode::new_with_identity(&host, port, cert, store, keypair, identity);
     if !family.is_empty() {
         info!("Operator family: {} — clients won't put two of your relays in one circuit", family);
         node.set_family(family.clone());
@@ -1867,15 +1886,6 @@ async fn main() -> Result<()> {
         node.load_guard_sample(dir.join("guard_sample.json"));
     }
 
-    // Give the node its descriptor signing key. Without it the relay can't
-    // make a claim anyone can check, and `--family` goes back to only working
-    // for people who run an authority.
-    if let Some(sk) = load_or_create_signing_key() {
-        node.set_signing_key(sk);
-    } else {
-        warn!("could not load or mint a descriptor signing key — this relay \
-               won't be able to declare its family to other authorities");
-    }
     if dos_protection {
         info!("DoS protection on: max {} circuits/min and {} connections per address \
                (consensus relays and loopback exempt)",

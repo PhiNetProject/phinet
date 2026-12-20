@@ -35,7 +35,8 @@ consensus, sealed-sender messaging, and hidden services.
   can reach it, and on a desktop any local process can.
 - **The com UI** (127.0.0.1:7801) validates `Host` and rejects cross-origin
   requests, so a web page you visit can't drive it.
-- **`identity.json`** holds this node's private x25519 static key, and
+- **`identity.json`** holds this node's private Ed25519 identity key (its
+  node id is that key's hash) and its x25519 static key, and
   `hs_identity_*.json` hold hidden-service private keys. Whoever has them can
   impersonate the node or the site. They're mode 0600 and gitignored — don't
   commit them, don't copy them between machines.

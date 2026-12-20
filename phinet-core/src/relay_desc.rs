@@ -28,37 +28,18 @@
 //! relays acquire an Ed25519 identity key here, and the descriptor is signed
 //! with it.
 //!
-//! ## Binding: why the signing key isn't a second identity
+//! ## Binding: the signing key is the identity
 //!
-//! A signature only means something if you know whose key it is. Anyone can
-//! generate an Ed25519 key and claim to be node `abc…` — nothing in the
-//! mathematics objects.
+//! A signature only means something if you know whose key it is. The node id
+//! is the hash of the Ed25519 identity key (`identity::node_id`), so a
+//! descriptor binds itself: its node id must hash from the key that signed
+//! it, and only that node holds the key. A descriptor can travel through any
+//! peer and be checked by anyone, with no prior meeting.
 //!
-//! The binding comes from the link. When a relay connects, the ΦNET handshake
-//! proves it holds the cert and static key for its node id: only the real
-//! node can do that. The signing key it presents over that authenticated link
-//! is therefore genuinely its own, and we pin it. Afterwards, a descriptor
-//! for that node id — arriving over any path, gossiped through any peer —
-//! must verify against the pinned key.
-//!
-//! This gives descriptors what they were missing: they can travel. Everything
-//! after the first meeting is verifiable by anyone.
-//!
-//! ## What this deliberately does not solve
-//!
-//! Pinning binds a key to a node id **for nodes we have met**. A descriptor
-//! for a node id we've never linked to can't be verified against anything, so
-//! we don't accept it. On a small network where everyone links to everyone,
-//! that costs nothing. On a large one it means descriptors propagate only as
-//! far as the acquaintance graph, and the real fix is to carry the signing
-//! key inside the `PhiCert` itself — so the node id *commits* to it and no
-//! meeting is required.
-//!
-//! That's the right design and it isn't done here, because changing the cert
-//! changes every node id on the network, and node id churn is the thing that
-//! caused the consensus/rotation failures this codebase has already fought.
-//! It should happen at a version boundary, deliberately, not as a side effect
-//! of adding family support.
+//! (Before node ids came from identity keys, the binding was a key pinned
+//! over the first authenticated link, and whoever connected first could set
+//! it; and a `PhiCert` holds no secret, so the link didn't authenticate
+//! anyone either.)
 //!
 //! ## Self-declared, therefore not trusted
 //!
@@ -90,7 +71,7 @@ pub const MAX_CLOCK_SKEW_SECS: u64 = 10 * 60;
 /// A relay's signed self-declaration.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct RelayDescriptor {
-    /// The node this describes. Must match the link it was pinned over.
+    /// The node this describes: `identity::node_id(signing_pub)`.
     pub node_id_hex: String,
     /// Ed25519 public key that signs this descriptor, hex.
     pub signing_pub_hex: String,
@@ -168,28 +149,30 @@ pub fn build(
 #[derive(Debug, PartialEq)]
 pub enum DescError {
     BadSignature,
-    /// The signing key isn't the one we pinned for this node id over an
-    /// authenticated link. Either the node rotated keys (which it may not do
-    /// unilaterally) or someone is impersonating it.
+    /// The node id isn't the hash of the key that signed: someone signed a
+    /// claim to be a node they aren't.
     WrongKey,
     Expired,
     FromTheFuture,
     Malformed(&'static str),
 }
 
-/// Check a descriptor's signature and freshness.
+/// Check a descriptor's signature, freshness and identity.
 ///
-/// `expect_signing_pub` is the key pinned for this node id. `None` means we
-/// have never met this node: the signature can be checked for internal
-/// consistency, but consistency is not identity — anyone can sign their own
-/// lies correctly — so this returns `WrongKey` rather than pretending.
+/// Self-certifying: the node id must be `identity::node_id` of the signing
+/// key, so only the node's own identity key can sign for it. (Before relay
+/// identities were Ed25519 keys this needed a key pinned over a link, which
+/// whoever connected first could set.)
 pub fn verify(
     d: &RelayDescriptor,
-    expect_signing_pub: Option<&str>,
     now: u64,
 ) -> Result<(), DescError> {
-    let pinned = expect_signing_pub.ok_or(DescError::WrongKey)?;
-    if pinned != d.signing_pub_hex { return Err(DescError::WrongKey); }
+    let pk_check: [u8; 32] = hex::decode(&d.signing_pub_hex).ok()
+        .and_then(|v| v.try_into().ok())
+        .ok_or(DescError::Malformed("signing_pub"))?;
+    if hex::encode(crate::identity::node_id(&pk_check)) != d.node_id_hex {
+        return Err(DescError::WrongKey);
+    }
 
     if d.published > now.saturating_add(MAX_CLOCK_SKEW_SECS) {
         return Err(DescError::FromTheFuture);
@@ -218,37 +201,41 @@ mod tests {
 
     fn key() -> SigningKey { SigningKey::generate(&mut OsRng) }
 
-    fn desc(k: &SigningKey, family: &str, published: u64) -> RelayDescriptor {
-        build(k, "aa".repeat(32), "10.0.0.1".into(), 7700, "bb".repeat(32),
-              family.into(), "default".into(), published)
+    fn id_of(k: &SigningKey) -> String {
+        hex::encode(crate::identity::node_id(&k.verifying_key().to_bytes()))
     }
 
-    fn pin(k: &SigningKey) -> String { hex::encode(k.verifying_key().to_bytes()) }
+    fn desc(k: &SigningKey, family: &str, published: u64) -> RelayDescriptor {
+        build(k, id_of(k), "10.0.0.1".into(), 7700, "bb".repeat(32),
+              family.into(), "default".into(), published)
+    }
 
     #[test]
     fn a_relays_own_descriptor_verifies() {
         let k = key();
         let d = desc(&k, "acme", 1000);
-        assert_eq!(verify(&d, Some(&pin(&k)), 1000), Ok(()));
+        assert_eq!(verify(&d, 1000), Ok(()));
     }
 
     #[test]
-    fn an_unmet_node_is_not_trusted_just_because_it_signed_correctly() {
-        // The whole point of pinning: a valid signature proves someone owns a
-        // key, not that the key owns the node id. Anyone can sign their own
-        // claim to be someone else.
+    fn a_correct_signature_over_someone_elses_node_id_is_refused() {
+        // A valid signature proves someone owns a key, not that the key owns
+        // the node id. The id must be the hash of the signing key.
         let k = key();
-        let d = desc(&k, "acme", 1000);
-        assert_eq!(verify(&d, None, 1000), Err(DescError::WrongKey));
+        let other = key();
+        let d = build(&k, id_of(&other), "10.0.0.1".into(), 7700, "bb".repeat(32),
+                      "".into(), "default".into(), 1000);
+        assert_eq!(verify(&d, 1000), Err(DescError::WrongKey));
     }
 
     #[test]
     fn impersonation_with_a_different_key_is_refused() {
         let real = key();
         let attacker = key();
-        // Attacker claims the same node id, signs perfectly with their key.
-        let forged = desc(&attacker, "attacker", 1000);
-        assert_eq!(verify(&forged, Some(&pin(&real)), 1000), Err(DescError::WrongKey));
+        // Attacker claims the real node's id, signs perfectly with their key.
+        let forged = build(&attacker, id_of(&real), "10.0.0.1".into(), 7700,
+                           "bb".repeat(32), "attacker".into(), "default".into(), 1000);
+        assert_eq!(verify(&forged, 1000), Err(DescError::WrongKey));
     }
 
     #[test]
@@ -258,7 +245,7 @@ mod tests {
         let k = key();
         let mut d = desc(&k, "", 1000);
         d.family = "everyone".into();
-        assert_eq!(verify(&d, Some(&pin(&k)), 1000), Err(DescError::BadSignature));
+        assert_eq!(verify(&d, 1000), Err(DescError::BadSignature));
     }
 
     #[test]
@@ -266,7 +253,7 @@ mod tests {
         let k = key();
         let mut d = desc(&k, "", 1000);
         d.host = "evil.example".into();
-        assert_eq!(verify(&d, Some(&pin(&k)), 1000), Err(DescError::BadSignature));
+        assert_eq!(verify(&d, 1000), Err(DescError::BadSignature));
     }
 
     #[test]
@@ -276,7 +263,7 @@ mod tests {
         let k = key();
         let mut d = desc(&k, "", 1000);
         d.static_pub_hex = "cc".repeat(32);
-        assert_eq!(verify(&d, Some(&pin(&k)), 1000), Err(DescError::BadSignature));
+        assert_eq!(verify(&d, 1000), Err(DescError::BadSignature));
     }
 
     #[test]
@@ -285,7 +272,7 @@ mod tests {
         // operator made deliberately.
         let k = key();
         let d = desc(&k, "", 1000);
-        assert_eq!(verify(&d, Some(&pin(&k)), 1000 + DESC_LIFETIME_SECS + 1),
+        assert_eq!(verify(&d, 1000 + DESC_LIFETIME_SECS + 1),
                    Err(DescError::Expired));
     }
 
@@ -293,14 +280,14 @@ mod tests {
     fn small_clock_skew_is_tolerated() {
         let k = key();
         let d = desc(&k, "", 1000);
-        assert_eq!(verify(&d, Some(&pin(&k)), 999), Ok(()), "clocks disagree; that's normal");
+        assert_eq!(verify(&d, 999), Ok(()), "clocks disagree; that's normal");
     }
 
     #[test]
     fn a_descriptor_from_next_week_is_refused() {
         let k = key();
         let d = desc(&k, "", 100_000);
-        assert_eq!(verify(&d, Some(&pin(&k)), 1000), Err(DescError::FromTheFuture));
+        assert_eq!(verify(&d, 1000), Err(DescError::FromTheFuture));
     }
 
     #[test]
@@ -322,6 +309,6 @@ mod tests {
         let s = serde_json::to_string(&d).unwrap();
         let back: RelayDescriptor = serde_json::from_str(&s).unwrap();
         assert_eq!(d, back);
-        assert_eq!(verify(&back, Some(&pin(&k)), 1000), Ok(()));
+        assert_eq!(verify(&back, 1000), Ok(()));
     }
 }

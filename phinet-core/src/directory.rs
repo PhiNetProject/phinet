@@ -100,8 +100,9 @@ bitflags::bitflags! {
         const EXIT   = 1 << 3;
         /// Currently the peer is responsive on its advertised port.
         const RUNNING = 1 << 4;
-        /// Authority has verified the peer's identity vs. the
-        /// embedded static_pub via a fresh ntor handshake recently.
+        /// The listed static_pub is the one the relay proved to the
+        /// measuring authority: signed by its identity key in the link
+        /// handshake, then used for a successful ntor CREATE.
         const VALID  = 1 << 5;
     }
 }

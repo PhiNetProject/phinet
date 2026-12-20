@@ -328,7 +328,7 @@ echo '{"cmd":"peers"}' | nc 127.0.0.1 7799
 
 ```
 ~/.phinet/
-  identity.json        Your node identity (cert + PoW solution)
+  identity.json        Your node identity (Ed25519 identity key, link key, cert + PoW)
   sites/
     <hs_id>/
       _meta.json       {name, hs_id, nonce_hex, created}
@@ -352,7 +352,8 @@ They are **never indexed** anywhere. Share them out-of-band — the inability to
 
 | Property | Implementation |
 |----------|----------------|
-| Node identity | ΦNET v2 cert: n=2p, J-first construction, Miller-Rabin 40-witness |
+| Node identity | Ed25519 identity key; node id = SHA-256("phinet-node-id-v3" ‖ key). Each side signs the link handshake transcript with it, and relay descriptors are self-certifying |
+| Admission cert | ΦNET v2 cert: n=2p, J-first construction, Miller-Rabin 40-witness. Its PoW is bound to the identity key |
 | Peer admission | Argon2id PoW — memory-hard, scales with cert bit size |
 | Key exchange | Hybrid X25519 + ML-KEM-1024 (post-quantum) |
 | Session encryption | ChaCha20-Poly1305, per-direction AtomicU64 nonce counter |
@@ -363,7 +364,6 @@ They are **never indexed** anywhere. Share them out-of-band — the inability to
 | HS anonymity | Intro points, PIR-style descriptor fetch |
 | Intro-point DoS | Hashcash puzzle, auto-adjusting 12-28 bits |
 | Post anonymity | Ephemeral X25519 key per board post, SHA-256 MAC |
-| φ-rotation | Cert rotates every hour (same cluster_id, new n) |
 
 ---
 

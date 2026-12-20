@@ -242,7 +242,6 @@ pub enum Message {
     BoardFetch(BoardFetch),
     BoardPosts(BoardPosts),
     Padding(Padding),
-    CertRotate(CertRotate),
 }
 
 // ── Handshake ─────────────────────────────────────────────────────────
@@ -303,6 +302,10 @@ pub struct Handshake {
     /// Static X25519 public key for onion routing (hex)
     pub static_pub:    String,
     pub listen_port:   u16,
+    /// Ed25519 identity public key (hex). The node id is its hash.
+    pub identity_pub:  String,
+    /// Identity signature over the link transcript (hex); see `identity`.
+    pub link_sig:      String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +317,10 @@ pub struct HandshakeAck {
     pub mlkem_ct:      String,
     pub static_pub:    String,
     pub listen_port:   u16,
+    /// Ed25519 identity public key (hex). The node id is its hash.
+    pub identity_pub:  String,
+    /// Identity signature over the link transcript (hex); see `identity`.
+    pub link_sig:      String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -533,34 +540,6 @@ pub struct Padding {
     pub data: String, // hex-encoded random bytes
 }
 
-/// Announced when a node rotates its cert. The new cert identifies a
-/// fresh node_id; continuity with the old identity is proven by
-/// `link_sig`, an HMAC keyed by a secret derived from the old cert's
-/// connection-session key. A receiving peer who already had an open
-/// session with the old node_id verifies link_sig before replacing
-/// its routing-table entry, so an attacker cannot hijack a peer by
-/// broadcasting a forged CertRotate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CertRotate {
-    /// Previous node_id, hex-encoded. Receiver uses this to look up
-    /// which session's HMAC-salt to verify `link_sig` against.
-    pub old_node_id: String,
-    /// New node_id, hex-encoded. Derived from the new cert.
-    pub new_node_id: String,
-    /// The new cert's public fields in JSON (serialized `PhiCert`).
-    /// Receiver verifies the math before trusting anything else.
-    pub new_cert_json: String,
-    /// Monotonic sequence number. Must strictly increase per old_node_id
-    /// to prevent replay of an older rotation announcement.
-    pub seq: u64,
-    /// Unix timestamp of rotation (sanity only, not security-critical).
-    pub ts: u64,
-    /// Hex-encoded 32-byte HMAC-SHA256 over
-    ///   (old_node_id || new_node_id || new_cert_json || seq || ts)
-    /// keyed by a value derived from the session key shared with the
-    /// peer. See node.rs `build_cert_rotate` / `verify_cert_rotate`.
-    pub link_sig: String,
-}
 
 // ── Tests ─────────────────────────────────────────────────────────────
 

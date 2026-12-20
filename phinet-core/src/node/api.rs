@@ -493,18 +493,10 @@ impl PhiNode {
         self.save_guard_sample();
     }
 
-    /// Give this relay the key it signs its descriptor with.
-    pub fn set_signing_key(&self, k: ed25519_dalek::SigningKey) {
-        *self.signing_key.write().unwrap() = Some(k);
-    }
-
-    /// This relay's own descriptor, signed — or `None` if no signing key was
-    /// configured (a client, or an older identity).
+    /// This relay's own descriptor, signed with its identity key.
     pub fn my_descriptor(&self) -> Option<crate::relay_desc::RelayDescriptor> {
-        let g = self.signing_key.read().unwrap();
-        let k = g.as_ref()?;
         Some(crate::relay_desc::build(
-            k,
+            &self.identity,
             self.node_id_hex(),
             self.host.clone(),
             self.port,
@@ -515,38 +507,8 @@ impl PhiNode {
         ))
     }
 
-    /// Pin a peer's signing key, learned over a link the ΦNET handshake has
-    /// already authenticated.
-    ///
-    /// This is the only place a key becomes attributable to a node id. The
-    /// handshake proved the peer holds the cert and static key for that id —
-    /// only the real node can do that — so the signing key it presents here
-    /// is genuinely its own. Everything afterwards is checked against this.
-    ///
-    /// A node that presents a *different* key later is refused rather than
-    /// re-pinned: silently accepting a new key would make the pin decorative,
-    /// since impersonation is exactly what it exists to catch.
-    pub fn pin_signing_key(&self, node_id: [u8; 32], signing_pub_hex: String) -> bool {
-        let mut m = self.pinned_keys.write().unwrap();
-        match m.get(&node_id) {
-            Some(existing) if *existing != signing_pub_hex => {
-                warn!("node {} presented a different signing key than the one \
-                       pinned for it — refusing. Either it rotated keys (which \
-                       it may not do unilaterally) or something is impersonating it.",
-                      &hex::encode(node_id)[..12]);
-                false
-            }
-            Some(_) => true,
-            None => { m.insert(node_id, signing_pub_hex); true }
-        }
-    }
-
-    pub fn pinned_signing_key(&self, node_id: &[u8; 32]) -> Option<String> {
-        self.pinned_keys.read().unwrap().get(node_id).cloned()
-    }
-
-    /// Accept a descriptor if it verifies against the key we pinned.
-    /// Verify and store a relay descriptor.
+    /// Verify and store a relay descriptor. A descriptor is self-certifying:
+    /// its node id must be the hash of the key that signed it.
     ///
     /// Returns `true` only when the descriptor is NEW or CHANGED — that is the
     /// signal callers use to decide whether to gossip it onward. Returning true
@@ -559,13 +521,7 @@ impl PhiNode {
     /// against what we already hold makes the gossip terminate: a descriptor
     /// propagates once and then goes quiet until it genuinely changes.
     pub fn accept_descriptor(&self, d: crate::relay_desc::RelayDescriptor) -> bool {
-        let node_id: [u8; 32] = match hex::decode(&d.node_id_hex).ok()
-            .and_then(|v| v.try_into().ok()) {
-            Some(n) => n,
-            None => return false,
-        };
-        let pinned = self.pinned_signing_key(&node_id);
-        match crate::relay_desc::verify(&d, pinned.as_deref(), crate::com::now_secs()) {
+        match crate::relay_desc::verify(&d, crate::com::now_secs()) {
             Ok(()) => {
                 let mut map = self.descriptors.write().unwrap();
                 // Only a strictly newer descriptor is news. A relay re-signs

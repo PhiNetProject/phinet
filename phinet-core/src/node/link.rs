@@ -66,17 +66,6 @@ impl PhiNode {
             tokio::spawn(async move { n.guard_refresh_loop().await });
         }
         {
-            // Cert rotation changes the node_id, which conflicts with the
-            // stable identity that consensus relies on (a rotated relay no
-            // longer matches its consensus entry → reap/reconnect churn that
-            // tears down circuits). OFF by default; opt in with
-            // PHINET_CERT_ROTATE=1 for ephemeral client unlinkability only.
-            if std::env::var("PHINET_CERT_ROTATE").as_deref() == Ok("1") {
-                let n = Arc::clone(&self);
-                tokio::spawn(async move { n.rotation_loop().await });
-            }
-        }
-        {
             let n = Arc::clone(&self);
             tokio::spawn(async move { n.hs_republish_loop().await });
         }
@@ -305,19 +294,35 @@ impl PhiNode {
             _ => return Err(Error::Handshake("expected HANDSHAKE".into())),
         };
 
+        // The peer's identity: its signature over this connection's
+        // ephemerals and its static key, with the key that hashes to its
+        // node id. Without it the link key authenticates nobody.
+        let peer_static = parse_key(&hs.static_pub)
+            .ok_or_else(|| Error::Handshake("bad static_pub".into()))?;
+        let t = crate::identity::link_transcript(crate::identity::Role::Initiator,
+            &ephem_peer, &our_ephem.public_bytes(), &peer_static, hs.listen_port);
+        let Some(peer_id) = crate::identity::verify_link(&hs.identity_pub, &hs.link_sig, &t) else {
+            wire::send_session(&mut wr, &Message::Reject(Reject { reason: "bad identity signature".into() }), &session).await?;
+            return Err(Error::Handshake("bad identity signature".into()));
+        };
+        let peer_identity = parse_key(&hs.identity_pub)
+            .ok_or_else(|| Error::Handshake("bad identity_pub".into()))?;
+
         let peer_cert = PhiCert::from_wire(&hs.cert)
             .map_err(|e| Error::Handshake(format!("cert: {e}")))?;
         if !peer_cert.verify() {
             wire::send_session(&mut wr, &Message::Reject(Reject { reason: "invalid cert".into() }), &session).await?;
             return Err(Error::Handshake("invalid cert".into()));
         }
-        if !verify_admission(&peer_cert, &hs.admission_pow) {
+        if !verify_admission(&peer_cert, &peer_identity, &hs.admission_pow) {
             wire::send_session(&mut wr, &Message::Reject(Reject { reason: "invalid pow".into() }), &session).await?;
             return Err(Error::Handshake("invalid PoW".into()));
         }
 
-        // Step 4: send our HANDSHAKE_ACK, also encrypted.
+        // Step 4: send our HANDSHAKE_ACK, also encrypted, signed the same way.
         let my_cert = self.cert.read().unwrap().clone();
+        let our_t = crate::identity::link_transcript(crate::identity::Role::Responder,
+            &ephem_peer, &our_ephem.public_bytes(), &self.keypair.public_bytes(), self.port);
         wire::send_session(&mut wr, &Message::HandshakeAck(HandshakeAck {
             cert:          my_cert.to_wire(),
             admission_pow: self.pow.clone(),
@@ -325,10 +330,12 @@ impl PhiNode {
             mlkem_ct:      String::new(),
             static_pub:    hex::encode(self.keypair.public_bytes()),
             listen_port:   self.port,
+            identity_pub:  hex::encode(self.identity_pub()),
+            link_sig:      hex::encode(crate::identity::sign_link(&self.identity, &our_t)),
         }), &session).await?;
 
         let info = PeerInfo {
-            node_id:    peer_cert.node_id(),
+            node_id:    peer_id,
             host:       addr.ip().to_string(),
             port:       hs.listen_port,
             cert:       hs.cert,
@@ -370,16 +377,9 @@ impl PhiNode {
 
         // Step 3: send our HANDSHAKE encrypted under the session — the
         // certificate never crosses the wire in the clear.
-        let cert = self.cert.read().unwrap().clone();
-        wire::send_session(&mut wr, &Message::Handshake(Handshake {
-            version:       PROTOCOL_VERSION,
-            cert:          cert.to_wire(),
-            admission_pow: self.pow.clone(),
-            ephem_pub:     String::new(), // ephemeral already exchanged in the clear
-            mlkem_pub:     String::new(),
-            static_pub:    hex::encode(self.keypair.public_bytes()),
-            listen_port:   self.port,
-        }), &session).await?;
+        wire::send_session(&mut wr,
+            &Message::Handshake(self.signed_handshake(&our_ephem.public_bytes(), &server_ephem)),
+            &session).await?;
 
         // Step 4: read the encrypted HANDSHAKE_ACK.
         let msg = time::timeout(HANDSHAKE_TIMEOUT,
@@ -391,9 +391,9 @@ impl PhiNode {
             _ => return Err(Error::Handshake("expected ACK".into())),
         };
 
-        let peer_cert = PhiCert::from_wire(&ack.cert)?;
+        let peer_id = self.check_ack(&ack, &our_ephem.public_bytes(), &server_ephem)?;
         let info      = PeerInfo {
-            node_id:    peer_cert.node_id(),
+            node_id:    peer_id,
             host:       host.to_string(),
             port,
             cert:       ack.cert,
@@ -436,23 +436,16 @@ impl PhiNode {
         })).await.is_err() { return None; }
 
         // Step 3: send our handshake.
-        let cert = self.cert.read().unwrap().clone();
-        if wire::send_session(&mut wr, &Message::Handshake(Handshake {
-            version:       PROTOCOL_VERSION,
-            cert:          cert.to_wire(),
-            admission_pow: self.pow.clone(),
-            ephem_pub:     String::new(),
-            mlkem_pub:     String::new(),
-            static_pub:    hex::encode(self.keypair.public_bytes()),
-            listen_port:   self.port,
-        }), &session).await.is_err() { return None; }
+        if wire::send_session(&mut wr,
+            &Message::Handshake(self.signed_handshake(&our_ephem.public_bytes(), &server_ephem)),
+            &session).await.is_err() { return None; }
 
         // Step 4: read ACK → the identity actually answering at this address.
         let msg = time::timeout(HANDSHAKE_TIMEOUT,
                                 wire::recv_session(&mut rd, &session)).await.ok()?.ok()?;
         let ack = match msg { Message::HandshakeAck(a) => a, _ => return None };
-        let peer_cert = PhiCert::from_wire(&ack.cert).ok()?;
-        Some(peer_cert.node_id())
+        // Only a signature by the identity key proves who answered.
+        self.check_ack(&ack, &our_ephem.public_bytes(), &server_ephem).ok()
         // rd/wr dropped here — probe connection closed, nothing registered.
     }
 
@@ -470,6 +463,51 @@ impl PhiNode {
             }
         }
         ok
+    }
+
+    /// Our HANDSHAKE, signed over this connection's ephemerals.
+    fn signed_handshake(&self, our_ephem: &[u8; 32], server_ephem: &[u8; 32]) -> Handshake {
+        let cert = self.cert.read().unwrap().clone();
+        let t = crate::identity::link_transcript(crate::identity::Role::Initiator,
+            our_ephem, server_ephem, &self.keypair.public_bytes(), self.port);
+        Handshake {
+            version:       PROTOCOL_VERSION,
+            cert:          cert.to_wire(),
+            admission_pow: self.pow.clone(),
+            ephem_pub:     String::new(), // ephemeral already exchanged in the clear
+            mlkem_pub:     String::new(),
+            static_pub:    hex::encode(self.keypair.public_bytes()),
+            listen_port:   self.port,
+            identity_pub:  hex::encode(self.identity_pub()),
+            link_sig:      hex::encode(crate::identity::sign_link(&self.identity, &t)),
+        }
+    }
+
+    /// Check the responder's HANDSHAKE_ACK: its identity signature over
+    /// this connection, its cert, and its admission proof. Returns the
+    /// responder's node id, which only its identity key can produce.
+    fn check_ack(
+        &self,
+        ack: &HandshakeAck,
+        our_ephem: &[u8; 32],
+        server_ephem: &[u8; 32],
+    ) -> Result<[u8; 32]> {
+        let static_pub = parse_key(&ack.static_pub)
+            .ok_or_else(|| Error::Handshake("bad static_pub".into()))?;
+        let t = crate::identity::link_transcript(crate::identity::Role::Responder,
+            our_ephem, server_ephem, &static_pub, ack.listen_port);
+        let id = crate::identity::verify_link(&ack.identity_pub, &ack.link_sig, &t)
+            .ok_or_else(|| Error::Handshake("bad identity signature".into()))?;
+        let identity = parse_key(&ack.identity_pub)
+            .ok_or_else(|| Error::Handshake("bad identity_pub".into()))?;
+        let cert = PhiCert::from_wire(&ack.cert)?;
+        if !cert.verify() {
+            return Err(Error::Handshake("invalid cert".into()));
+        }
+        if !verify_admission(&cert, &identity, &ack.admission_pow) {
+            return Err(Error::Handshake("invalid PoW".into()));
+        }
+        Ok(id)
     }
 
     // ── Peer registration ─────────────────────────────────────────────
@@ -609,10 +647,8 @@ impl PhiNode {
                    &hex::encode(info.node_id)[..12]);
         }
 
-        // Send our descriptor over the link the handshake just authenticated.
-        // The peer pins the signing key it sees here, and from then on can
-        // check anything we sign — including descriptors that reach it via
-        // someone else.
+        // Send our descriptor; it is signed by our identity key, so the peer
+        // (and anyone it gossips it to) can check it.
         if let Some(d) = self.my_descriptor() {
             let _ = peer.send_msg(&Message::RelayDesc(d)).await;
         }
@@ -821,21 +857,8 @@ impl PhiNode {
                 }
             }
             Message::RelayDesc(d)   => {
-                // If this descriptor describes the peer that sent it, the
-                // link authenticated them: the handshake proved they hold the
-                // cert and static key for that node id, so the signing key
-                // they present is theirs and we can pin it. This first
-                // meeting is the only moment a key becomes attributable —
-                // afterwards, everything is checked against the pin.
-                if d.node_id_hex == hex::encode(src.info.node_id) {
-                    if !self.pin_signing_key(src.info.node_id, d.signing_pub_hex.clone()) {
-                        return;   // key changed under us — refuse, don't re-pin
-                    }
-                }
-                // Verified against the key pinned for this node id when we
-                // first met it over an authenticated link. A descriptor for a
-                // node we've never met has nothing to check against, so it's
-                // refused — a correct signature over a lie is still a lie.
+                // Self-certifying: the node id must hash from the key that
+                // signed it, so this is checked the same way whoever relayed it.
                 let id = d.node_id_hex.clone();
                 if self.accept_descriptor(d.clone()) {
                     debug!("accepted descriptor for {} (family={:?})",
@@ -951,8 +974,12 @@ impl PhiNode {
             Message::ComGroupStore(env) => self.handle_com_group_store(env, src).await,
             Message::ComFetch(f)    => self.handle_com_fetch(f, src).await,
             Message::ComMail(m)     => self.handle_com_mail(m).await,
-            Message::CertRotate(r)  => self.handle_cert_rotate(r, src).await,
             _                       => {}
         }
     }
+}
+
+/// A 32-byte key from hex.
+fn parse_key(h: &str) -> Option<[u8; 32]> {
+    hex::decode(h).ok()?.try_into().ok()
 }

@@ -379,12 +379,10 @@ pub struct PhiNode {
     /// Per-address circuit/connection limits. Off unless the operator turns
     /// it on. See `dos`.
     dos: std::sync::Mutex<crate::dos::DosGuard>,
-    /// Ed25519 key this relay signs its descriptor with. See `relay_desc`.
-    signing_key: std::sync::RwLock<Option<ed25519_dalek::SigningKey>>,
-    /// Signing keys pinned to node ids, learned over authenticated links.
-    /// A descriptor claiming a node id must match what we pinned for it —
-    /// otherwise a valid signature would only prove someone owns *a* key.
-    pinned_keys: std::sync::RwLock<HashMap<[u8; 32], String>>,
+    /// This node's Ed25519 identity key. The node id is a hash of its
+    /// public half; links and relay descriptors are signed with it. See
+    /// `identity`.
+    identity: ed25519_dalek::SigningKey,
     /// Verified descriptors, by node id hex.
     descriptors: std::sync::RwLock<HashMap<String, crate::relay_desc::RelayDescriptor>>,
     /// The bounded set of guards this client is ever willing to use, and
@@ -488,16 +486,6 @@ pub struct PhiNode {
         tokio::sync::mpsc::UnboundedSender<hs_stream::HsStream>,
     >>,
 
-    /// Monotonic sequence number for our own cert rotations.
-    /// Starts at 0; each rotation broadcast increments and includes it,
-    /// so peers can reject replays and out-of-order announcements.
-    rotation_seq: AtomicU64,
-
-    /// Last rotation sequence accepted per old-node-id. Guards against
-    /// replay of a stale CertRotate: a peer who sees a valid rotation
-    /// with seq=N will reject any later rotation from the same old_id
-    /// with seq≤N.
-    seen_rotation_seqs: ARwLock<HashMap<[u8; 32], u64>>,
 
     /// Persistent replay cache for gossip messages (DHT stores, HS
     /// descriptors, board posts). Entries have a TTL so the cache
@@ -611,6 +599,16 @@ impl PhiNode {
         Self::new_with_keypair(host, port, cert, store, StaticKeypair::generate())
     }
 
+    /// Build a node with persisted static and identity keys. Relays must
+    /// use this: the identity key *is* the node id, and the consensus lists
+    /// both it and the static key.
+    pub fn new_with_identity(
+        host: &str, port: u16, cert: PhiCert, store: Arc<SiteStore>,
+        keypair: StaticKeypair, identity: ed25519_dalek::SigningKey,
+    ) -> Arc<Self> {
+        Self::build(host, port, cert, store, keypair, identity)
+    }
+
     /// Build a node with a caller-supplied static keypair. Relays must pass
     /// a *persisted* key: the consensus publishes this key as the relay's
     /// `B`, so regenerating it on restart invalidates the published entry
@@ -619,8 +617,17 @@ impl PhiNode {
         host: &str, port: u16, cert: PhiCert, store: Arc<SiteStore>,
         keypair: StaticKeypair,
     ) -> Arc<Self> {
-        let node_id = cert.node_id();
-        let pow     = solve_admission(&cert).expect("admission PoW failed");
+        let identity = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        Self::build(host, port, cert, store, keypair, identity)
+    }
+
+    fn build(
+        host: &str, port: u16, cert: PhiCert, store: Arc<SiteStore>,
+        keypair: StaticKeypair, identity: ed25519_dalek::SigningKey,
+    ) -> Arc<Self> {
+        let identity_pub = identity.verifying_key().to_bytes();
+        let node_id = crate::identity::node_id(&identity_pub);
+        let pow     = solve_admission(&cert, &identity_pub).expect("admission PoW failed");
         Arc::new(PhiNode {
             host:    host.to_string(),
             port,
@@ -647,8 +654,7 @@ impl PhiNode {
             build_times:   std::sync::Mutex::new(crate::circuit_timing::BuildTimes::new()),
             path_bias:     std::sync::Mutex::new(crate::path_bias::PathBias::new()),
             dos:           std::sync::Mutex::new(crate::dos::DosGuard::new()),
-            signing_key:   std::sync::RwLock::new(None),
-            pinned_keys:   std::sync::RwLock::new(HashMap::new()),
+            identity,
             descriptors:   std::sync::RwLock::new(HashMap::new()),
             guard_sample:  std::sync::RwLock::new(crate::guard_sample::SampledSet::new()),
             guard_sample_path: std::sync::RwLock::new(None),
@@ -683,12 +689,10 @@ impl PhiNode {
             hs_response_collectors: ARwLock::new(HashMap::new()),
             hs_streams:            ARwLock::new(HashMap::new()),
             hs_stream_listeners:   ARwLock::new(HashMap::new()),
-            rotation_seq:          AtomicU64::new(0),
             hs_rx:             AtomicU64::new(0),
             hs_rx_verify_fail: AtomicU64::new(0),
             hs_rx_replay:      AtomicU64::new(0),
             hs_rx_stored:      AtomicU64::new(0),
-            seen_rotation_seqs:    ARwLock::new(HashMap::new()),
             replay_cache: {
                 let dir = dirs::home_dir()
                     .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -723,7 +727,11 @@ impl PhiNode {
         })
     }
 
-    pub fn node_id(&self) -> [u8; 32]  { self.cert.read().unwrap().node_id() }
+    pub fn node_id(&self) -> [u8; 32]  {
+        crate::identity::node_id(&self.identity_pub())
+    }
+    /// This node's Ed25519 identity public key.
+    pub fn identity_pub(&self) -> [u8; 32] { self.identity.verifying_key().to_bytes() }
     pub fn node_id_hex(&self) -> String { hex::encode(self.node_id()) }
 
     /// Current depth of the HS-side pending-rendezvous queue. Used by
@@ -794,92 +802,6 @@ pub mod hs_stream; // long-lived bidirectional streams to hidden services
 mod maint;     // background maintenance loops
 
 
-/// Compute the HMAC-SHA256 tag binding a CertRotate announcement to
-/// the (old, new) identity transition. Both sides of a peer session
-/// derive the same `link_key` via `Session::rotation_link_key`, so
-/// the receiver can recompute this tag and compare byte-for-byte.
-/// Returns exactly 32 bytes; no truncation.
-fn compute_rotation_sig(
-    link_key: &[u8; 32],
-    old_node_id: &[u8; 32],
-    new_node_id: &[u8; 32],
-    new_cert_json: &str,
-    seq: u64,
-    ts: u64,
-) -> [u8; 32] {
-    use hmac::{Hmac, Mac};
-    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(link_key)
-        .expect("hmac key");
-    mac.update(b"phinet-cert-rotate-v1:");
-    mac.update(old_node_id);
-    mac.update(new_node_id);
-    mac.update(new_cert_json.as_bytes());
-    mac.update(&seq.to_be_bytes());
-    mac.update(&ts.to_be_bytes());
-    let tag = mac.finalize().into_bytes();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&tag);
-    out
-}
-
-/// Pure-function rotation verification. Returns the parsed new cert
-/// on success or an error describing which check failed. Used by
-/// `handle_cert_rotate` and directly by unit tests.
-///
-/// Checks performed (all must pass):
-/// 1. HMAC `link_sig` matches `compute_rotation_sig` under `link_key`.
-/// 2. New cert JSON parses and `PhiCert::verify()` returns true.
-/// 3. Derived node_id matches claimed `new_node_id`.
-pub(crate) fn verify_rotation(
-    link_key: &[u8; 32],
-    msg: &crate::wire::CertRotate,
-) -> Result<crate::cert::PhiCert> {
-    // Parse IDs
-    let old_id_vec = hex::decode(&msg.old_node_id)
-        .map_err(|_| Error::Crypto("cert rotate: bad old_node_id hex".into()))?;
-    if old_id_vec.len() != 32 {
-        return Err(Error::Crypto("cert rotate: old_node_id not 32 bytes".into()));
-    }
-    let mut old_id = [0u8; 32]; old_id.copy_from_slice(&old_id_vec);
-
-    let new_id_vec = hex::decode(&msg.new_node_id)
-        .map_err(|_| Error::Crypto("cert rotate: bad new_node_id hex".into()))?;
-    if new_id_vec.len() != 32 {
-        return Err(Error::Crypto("cert rotate: new_node_id not 32 bytes".into()));
-    }
-    let mut new_id = [0u8; 32]; new_id.copy_from_slice(&new_id_vec);
-
-    // HMAC
-    let sig_vec = hex::decode(&msg.link_sig)
-        .map_err(|_| Error::Crypto("cert rotate: bad sig hex".into()))?;
-    if sig_vec.len() != 32 {
-        return Err(Error::Crypto("cert rotate: sig not 32 bytes".into()));
-    }
-    let mut sig = [0u8; 32]; sig.copy_from_slice(&sig_vec);
-
-    let expect = compute_rotation_sig(
-        link_key, &old_id, &new_id, &msg.new_cert_json, msg.seq, msg.ts);
-    if !ct_eq_32(&sig, &expect) {
-        return Err(Error::AuthFailed);
-    }
-
-    // Cert JSON + math
-    let wire_cert: crate::cert::WireCert = serde_json::from_str(&msg.new_cert_json)
-        .map_err(|e| Error::Crypto(format!("cert rotate: json: {e}")))?;
-    let new_cert = crate::cert::PhiCert::from_wire(&wire_cert)?;
-    if !new_cert.verify() {
-        return Err(Error::Crypto("cert rotate: math failed".into()));
-    }
-
-    // Binding: new_id must be the derived node_id of the new cert
-    let derived = new_cert.node_id();
-    if derived != new_id {
-        return Err(Error::Crypto("cert rotate: node_id binding mismatch".into()));
-    }
-
-    Ok(new_cert)
-}
-
 fn rand_bytes(n: usize) -> Vec<u8> {
     let mut v = vec![0u8; n];
     OsRng.fill_bytes(&mut v);
@@ -887,167 +809,13 @@ fn rand_bytes(n: usize) -> Vec<u8> {
 }
 
 
-use crate::timing::ct_eq_32;
 
 // ── Tests ─────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-mod rotation_tests {
+mod descriptor_tests {
     use super::*;
     use crate::cert::{PhiCert, CertBits};
-    use crate::wire::CertRotate;
-
-    /// Build a small valid cert for testing. Uses smallest available
-    /// bit size to keep test runtime reasonable.
-    fn small_cert() -> PhiCert {
-        PhiCert::generate(CertBits::B256).expect("gen cert")
-    }
-
-    fn make_rotation(
-        old_cert: &PhiCert,
-        new_cert: &PhiCert,
-        link_key: &[u8; 32],
-        seq: u64,
-        ts: u64,
-    ) -> CertRotate {
-        let old_id = old_cert.node_id();
-        let new_id = new_cert.node_id();
-        let wire   = new_cert.to_wire();
-        let json   = serde_json::to_string(&wire).unwrap();
-        let sig    = compute_rotation_sig(link_key, &old_id, &new_id, &json, seq, ts);
-        CertRotate {
-            old_node_id:   hex::encode(old_id),
-            new_node_id:   hex::encode(new_id),
-            new_cert_json: json,
-            seq,
-            ts,
-            link_sig:      hex::encode(sig),
-        }
-    }
-
-    #[test]
-    fn valid_rotation_accepted() {
-        let old_cert = small_cert();
-        let new_cert = old_cert.rotate().unwrap();
-        let key      = [0x42u8; 32];
-        let msg      = make_rotation(&old_cert, &new_cert, &key, 1, 1700000000);
-
-        let verified = verify_rotation(&key, &msg).expect("should verify");
-        assert_eq!(verified.node_id(), new_cert.node_id());
-    }
-
-    #[test]
-    fn tampered_hmac_rejected() {
-        let old_cert = small_cert();
-        let new_cert = old_cert.rotate().unwrap();
-        let key      = [0x42u8; 32];
-        let mut msg  = make_rotation(&old_cert, &new_cert, &key, 1, 1700000000);
-
-        // Flip one bit in the hex sig
-        let mut bytes = hex::decode(&msg.link_sig).unwrap();
-        bytes[17] ^= 1;
-        msg.link_sig = hex::encode(bytes);
-
-        assert!(matches!(verify_rotation(&key, &msg), Err(Error::AuthFailed)));
-    }
-
-    #[test]
-    fn wrong_link_key_rejected() {
-        let old_cert = small_cert();
-        let new_cert = old_cert.rotate().unwrap();
-        let key      = [0x42u8; 32];
-        let msg      = make_rotation(&old_cert, &new_cert, &key, 1, 1700000000);
-
-        // Different key — an attacker who doesn't share our session
-        let wrong_key = [0x43u8; 32];
-        assert!(matches!(verify_rotation(&wrong_key, &msg), Err(Error::AuthFailed)));
-    }
-
-    #[test]
-    fn node_id_binding_enforced() {
-        // Attacker signs a rotation pointing to cert X but claims
-        // new_node_id is from cert Y. Verifier must catch the mismatch.
-        let old_cert = small_cert();
-        let new_cert = old_cert.rotate().unwrap();
-        let decoy    = small_cert();
-        let key      = [0x42u8; 32];
-
-        let old_id   = old_cert.node_id();
-        let fake_id  = decoy.node_id();     // doesn't match the embedded cert
-        let real_id  = new_cert.node_id();
-        assert_ne!(fake_id, real_id);
-
-        let wire = new_cert.to_wire();
-        let json = serde_json::to_string(&wire).unwrap();
-        let sig  = compute_rotation_sig(&key, &old_id, &fake_id, &json, 1, 0);
-        let msg  = CertRotate {
-            old_node_id:   hex::encode(old_id),
-            new_node_id:   hex::encode(fake_id),    // LIE
-            new_cert_json: json,
-            seq:           1,
-            ts:            0,
-            link_sig:      hex::encode(sig),
-        };
-        // HMAC passes (we signed the lie), but binding check fails.
-        let err = verify_rotation(&key, &msg);
-        assert!(err.is_err());
-        let err_str = format!("{:?}", err.unwrap_err());
-        assert!(err_str.contains("binding") || err_str.contains("node_id"),
-                "expected binding error, got: {}", err_str);
-    }
-
-    #[test]
-    fn corrupt_cert_json_rejected() {
-        let old_cert = small_cert();
-        let new_cert = old_cert.rotate().unwrap();
-        let key      = [0x42u8; 32];
-        let mut msg  = make_rotation(&old_cert, &new_cert, &key, 1, 0);
-
-        // Mangle the JSON — HMAC will fail first since the sig was
-        // computed over the original text.
-        msg.new_cert_json = "{not valid json".to_string();
-        // The HMAC was computed over the *original* json, so mangling
-        // the field invalidates it. verify_rotation hits HMAC check first.
-        assert!(verify_rotation(&key, &msg).is_err());
-    }
-
-    #[test]
-    fn sig_binds_to_seq_and_ts() {
-        // If attacker replays a valid rotation but changes seq/ts,
-        // the sig should no longer verify.
-        let old_cert = small_cert();
-        let new_cert = old_cert.rotate().unwrap();
-        let key      = [0x42u8; 32];
-        let mut msg  = make_rotation(&old_cert, &new_cert, &key, 5, 1700000000);
-
-        msg.seq = 6; // attacker tries to replay with higher seq
-        assert!(matches!(verify_rotation(&key, &msg), Err(Error::AuthFailed)));
-
-        let mut msg2 = make_rotation(&old_cert, &new_cert, &key, 5, 1700000000);
-        msg2.ts = 1700001000;
-        assert!(matches!(verify_rotation(&key, &msg2), Err(Error::AuthFailed)));
-    }
-
-    #[test]
-    fn compute_rotation_sig_is_deterministic() {
-        let key    = [0x11u8; 32];
-        let old_id = [0xAAu8; 32];
-        let new_id = [0xBBu8; 32];
-        let json   = r#"{"fake":"cert"}"#;
-
-        let s1 = compute_rotation_sig(&key, &old_id, &new_id, json, 42, 1000);
-        let s2 = compute_rotation_sig(&key, &old_id, &new_id, json, 42, 1000);
-        assert_eq!(s1, s2);
-
-        // Changing any field produces a different sig
-        let s_diff_key = compute_rotation_sig(&[0x12u8; 32], &old_id, &new_id, json, 42, 1000);
-        assert_ne!(s1, s_diff_key);
-        let s_diff_seq = compute_rotation_sig(&key, &old_id, &new_id, json, 43, 1000);
-        assert_ne!(s1, s_diff_seq);
-    }
-
-    // ── ResolvedIntro / resolve_hs_descriptor ──────────────────────
-
     use crate::hidden_service::HiddenService;
     use crate::hs_identity::{current_epoch, sign_descriptor};
     use x25519_dalek::{StaticSecret, PublicKey as XPub};
@@ -1961,6 +1729,84 @@ mod handshake_tests {
             "the client must not link to its vanguard directly");
     }
 
+    /// Nothing a node sends in public lets someone else become it. An
+    /// attacker who copies a relay's cert, admission proof, identity key and
+    /// static key (all of which cross the wire) but signs with its own key
+    /// is refused. Before identities were keys, cert + proof was the whole
+    /// identity, so this registered the attacker under the victim's node id.
+    #[tokio::test]
+    async fn copying_a_relays_public_handshake_doesnt_make_you_that_relay() {
+        use crate::wire::{self, ClientHello, Handshake, Message};
+        let victim = node(7680);
+        let target = node(7681);
+        let attacker_key = ed25519_dalek::SigningKey::generate(&mut OsRng);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = Arc::clone(&target);
+        let accept = tokio::spawn(async move {
+            let (sock, a) = listener.accept().await.unwrap();
+            srv.handle_incoming(sock, a).await
+        });
+
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (r, w) = tokio::io::split(stream);
+        let mut rd = tokio::io::BufReader::new(r);
+        let mut wr = tokio::io::BufWriter::new(w);
+        let Message::PowChallenge(ch) = wire::recv_raw(&mut rd).await.unwrap() else { panic!() };
+        let server_ephem: [u8; 32] = hex::decode(&ch.server_ephem).unwrap().try_into().unwrap();
+        let eph = crate::session::EphemeralKeypair::generate();
+        let shared = eph.dh(&x25519_dalek::PublicKey::from(server_ephem));
+        let session = Arc::new(crate::session::Session::new(&shared, true));
+        wire::send_raw(&mut wr, &Message::ClientHello(ClientHello {
+            ephem_pub: hex::encode(eph.public_bytes()),
+        })).await.unwrap();
+
+        // Everything the victim publishes, signed by someone else.
+        let t = crate::identity::link_transcript(crate::identity::Role::Initiator,
+            &eph.public_bytes(), &server_ephem, &victim.static_pub(), victim.port);
+        let forged = Handshake {
+            version:       PROTOCOL_VERSION,
+            cert:          victim.cert.read().unwrap().to_wire(),
+            admission_pow: victim.pow.clone(),
+            ephem_pub:     String::new(),
+            mlkem_pub:     String::new(),
+            static_pub:    hex::encode(victim.static_pub()),
+            listen_port:   victim.port,
+            identity_pub:  hex::encode(victim.identity_pub()),
+            link_sig:      hex::encode(crate::identity::sign_link(&attacker_key, &t)),
+        };
+        wire::send_session(&mut wr, &Message::Handshake(forged), &session).await.unwrap();
+
+        let res = accept.await.unwrap();
+        assert!(res.is_err(), "the forged handshake must be refused");
+        assert!(!target.peers.read().await.contains_key(&victim.node_id()),
+            "the attacker must not be registered under the victim's node id");
+    }
+
+    /// The admission proof is bound to the identity key: one node's proof
+    /// doesn't admit another.
+    #[test]
+    fn admission_proof_is_bound_to_the_identity() {
+        let n = node(7682);
+        let cert = n.cert.read().unwrap().clone();
+        assert!(crate::pow::verify_admission(&cert, &n.identity_pub(), &n.pow));
+        let other = ed25519_dalek::SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+        assert!(!crate::pow::verify_admission(&cert, &other, &n.pow));
+    }
+
+    /// A node id is the hash of the identity key, and links register peers
+    /// under it.
+    #[tokio::test]
+    async fn links_register_peers_by_identity_key() {
+        let a = node(7683);
+        let b = node(7684);
+        link(&a, &b).await;
+        assert_eq!(b.node_id(), crate::identity::node_id(&b.identity_pub()));
+        assert!(a.peers.read().await.contains_key(&b.node_id()));
+        assert!(b.peers.read().await.contains_key(&a.node_id()));
+    }
+
     /// A response larger than a single relay cell (RELAY_DATA_MAX = 496
     /// bytes) must be chunked by the HS and reassembled by the client.
     /// We serve a body well over that limit and check every byte comes
@@ -2021,8 +1867,7 @@ mod handshake_tests {
     async fn only_newer_relay_descriptors_are_news() {
         let a = node(7411);
         let k = ed25519_dalek::SigningKey::generate(&mut OsRng);
-        let x_id = [0x77u8; 32];
-        assert!(a.pin_signing_key(x_id, hex::encode(k.verifying_key().to_bytes())));
+        let x_id = crate::identity::node_id(&k.verifying_key().to_bytes());
         let now = crate::com::now_secs();
         let desc = |published: u64| crate::relay_desc::build(
             &k, hex::encode(x_id), "10.9.0.1".into(), 7700, hex::encode([5u8; 32]),

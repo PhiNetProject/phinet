@@ -5,6 +5,7 @@
 //! DHT, hidden services, and message board for the ΦNET overlay network.
 
 pub mod cert;
+pub mod identity;
 pub mod crypto;
 pub mod ntor;
 pub mod pow;
