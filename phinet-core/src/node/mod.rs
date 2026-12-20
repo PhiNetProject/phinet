@@ -44,6 +44,25 @@ pub const STALE_PEER_SECS:   u64      = 90;
 /// seconds already means the link is not carrying anything.
 pub const DUP_LIVE_SECS:     u64      = 5;
 
+/// While a link is younger than this, duplicates for the same peer are
+/// resolved by session id (lowest wins) instead of by "first registered" or
+/// by idleness.
+///
+/// Both ends must keep the same socket. Each end registers a socket when its
+/// own side of the handshake finishes, and the two ends can do that seconds
+/// apart (the initiator waits up to HANDSHAKE_TIMEOUT for the ACK). "First
+/// registered wins" let each end keep a different socket and close the one
+/// the other end kept, leaving no link. The idle check made it worse: a link
+/// whose other end had not registered yet received nothing, looked stale
+/// after DUP_LIVE_SECS, and was swapped for a socket the other end had
+/// already closed. The session id is the same at both ends of a socket, so
+/// both ends converge on the same one whatever order registrations arrive in.
+///
+/// Two handshake timeouts cover the widest gap between the two ends
+/// registering one socket. Older links are never replaced by a live
+/// duplicate, so an established link is not torn down by a stray redial.
+pub const CROSSED_DIAL_SECS: u64      = 2 * HANDSHAKE_TIMEOUT.as_secs();
+
 // ── Peer connection ───────────────────────────────────────────────────
 
 /// Decrements the live-link counter when the task owning a link's read half
@@ -177,6 +196,8 @@ pub struct PeerConn {
     /// socket: a flooder can put anything it likes in its own peer info.
     /// `None` for links we dialled out to, which we chose and don't limit.
     pub remote_ip: Option<std::net::IpAddr>,
+    /// Unix seconds when this link was registered.
+    pub opened:  u64,
     /// Circuit cells waiting to go out on this link, scheduled rather than
     /// queued FIFO. See `circuit_sched`.
     pub queues: Arc<CellQueues>,

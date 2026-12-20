@@ -518,6 +518,7 @@ impl PhiNode {
             session: Arc::clone(&session),
             last_seen: AtomicU64::new(crate::com::now_secs()),
             remote_ip,
+            opened: crate::com::now_secs(),
             queues: Arc::clone(&queues),
             tasks: std::sync::Mutex::new(Vec::new()),
         });
@@ -567,9 +568,21 @@ impl PhiNode {
             let now       = crate::com::now_secs();
             let mut peers = self.peers.write().await;
             match peers.get(&info.node_id) {
+                // A young live link: lowest session id wins, the same choice
+                // at both ends. Idleness is not used here, because a young
+                // link is silent until the other end registers it.
+                // See CROSSED_DIAL_SECS.
                 Some(existing)
                     if !existing.sender.is_closed()
-                       && existing.idle_secs(now) <= DUP_LIVE_SECS =>
+                       && now.saturating_sub(existing.opened) <= CROSSED_DIAL_SECS
+                       && session.id() < existing.session.id() =>
+                {
+                    peers.insert(info.node_id, Arc::clone(&peer))
+                }
+                Some(existing)
+                    if !existing.sender.is_closed()
+                       && (now.saturating_sub(existing.opened) <= CROSSED_DIAL_SECS
+                           || existing.idle_secs(now) <= DUP_LIVE_SECS) =>
                 {
                     // Logged at info!, not debug!. This branch is the other
                     // half of every flap: the rejecting side said nothing
@@ -585,7 +598,7 @@ impl PhiNode {
         };
         // Never leave an orphan pumping padding down a forgotten socket.
         if let Some(old) = displaced {
-            info!("replaced stale link to {}…", &hex::encode(info.node_id)[..12]);
+            info!("replaced link to {}… (stale, or lost the duplicate tie-break)", &hex::encode(info.node_id)[..12]);
             old.close();
         }
 
