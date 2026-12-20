@@ -1819,8 +1819,24 @@ mod handshake_tests {
 
         me.unsigned_testnet.store(true, std::sync::atomic::Ordering::Relaxed);
         let c = me.circuit_consensus().await.expect("testnet may use its peers");
-        assert_eq!(c.peers.len(), 3);
+        assert_eq!(c.peers.len(), 4, "its three peers and itself");
         assert!(c.signatures.is_empty());
+    }
+
+    /// The testnet consensus lists this node with its own link key, as a
+    /// signed one would. A client whose relay is a service's intro point
+    /// needs that entry to build the intro hop with the right ntor key.
+    #[tokio::test]
+    async fn testnet_consensus_lists_this_node_with_its_real_key() {
+        let me = node(7645);
+        let others: Vec<Arc<PhiNode>> = (0..3).map(|i| node(7646 + i)).collect();
+        for o in &others { link(&me, o).await; }
+        me.unsigned_testnet.store(true, std::sync::atomic::Ordering::Relaxed);
+        let c = me.circuit_consensus().await.unwrap();
+        let mine = c.peers.iter().find(|p| p.node_id_hex == hex::encode(me.node_id()))
+            .expect("this node must be listed");
+        assert_eq!(mine.static_pub_hex, hex::encode(me.keypair.public_bytes()));
+        assert_eq!(mine.port, me.port);
     }
 
     /// Every circuit enters through the same primary guard. Drawing a fresh

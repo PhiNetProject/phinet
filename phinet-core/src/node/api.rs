@@ -195,16 +195,23 @@ impl PhiNode {
         }
         let flags = (PeerFlags::STABLE | PeerFlags::FAST | PeerFlags::GUARD
                      | PeerFlags::EXIT | PeerFlags::RUNNING | PeerFlags::VALID).bits();
-        let peers = peers.iter().map(|p| PeerEntry {
+        let entry = |node_id: [u8; 32], host: String, port: u16, static_pub_hex: String| PeerEntry {
             family:         String::new(),
-            node_id_hex:    hex::encode(p.node_id),
-            host:           p.host.clone(),
-            port:           p.port,
-            static_pub_hex: p.static_pub.clone(),
-            flags,
+            node_id_hex:    hex::encode(node_id),
+            host, port, static_pub_hex, flags,
             bandwidth_kbs:  1000,
             exit_policy_summary: String::new(),
-        }).collect();
+        };
+        let mut peers: Vec<PeerEntry> = peers.iter()
+            .map(|p| entry(p.node_id, p.host.clone(), p.port, p.static_pub.clone()))
+            .collect();
+        // A signed consensus lists this relay too, so other nodes' choices
+        // that land on it (a service's intro point, say) resolve to its real
+        // key. Paths still exclude it by node id. Leaving it out made a
+        // client whose own relay was the intro point fall back to the
+        // service's intro key and fail every ntor handshake to itself.
+        peers.push(entry(self.node_id(), self.host.clone(), self.port,
+                         hex::encode(self.keypair.public_bytes())));
         Ok(ConsensusDocument {
             network_id:      "phinet-local".to_string(),
             shared_random:   String::new(),
