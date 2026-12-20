@@ -211,6 +211,19 @@ impl Stream {
         Ok(should_sendme)
     }
 
+    /// Count one DATA cell delivered to its destination (on the exit, the
+    /// TCP socket) and say whether a stream SENDME is due.
+    pub fn note_delivered(&mut self) -> bool {
+        self.delivered_since_sendme += 1;
+        if self.delivered_since_sendme >= STREAM_SENDME_DELIVERED {
+            self.delivered_since_sendme = 0;
+            true
+        } else { false }
+    }
+
+    /// Give back a window slot taken for a cell that wasn't sent.
+    pub fn refund_window(&mut self) { self.send_window += 1; }
+
     /// Receive a SENDME. Increment our send window.
     pub fn on_sendme(&mut self) {
         self.send_window += STREAM_SENDME_INC;
@@ -291,7 +304,11 @@ impl StreamMux {
         -> (u16, mpsc::Receiver<Vec<u8>>, tokio::sync::oneshot::Receiver<()>)
     {
         let id = self.fresh_id();
-        let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
+        // Room for a whole window (the cap is twice the start), so data the
+        // exit was allowed to send is never dropped while the application
+        // catches up. The reader acknowledges what it has consumed with
+        // stream SENDMEs, which is what bounds this.
+        let (tx, rx) = mpsc::channel::<Vec<u8>>((STREAM_WINDOW_START * 2) as usize);
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
         let s = Stream {
             id,

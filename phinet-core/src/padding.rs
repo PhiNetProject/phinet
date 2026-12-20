@@ -125,6 +125,51 @@ impl PaddingScheduler for NoPadding {
     fn on_padding_cell(&self, _: Instant) {}
 }
 
+/// Setup padding for hidden-service circuits, after Tor's prop 302
+/// circuit-setup machines: a few DROP cells at short random intervals
+/// right after the circuit is built, then nothing. Introduction and
+/// rendezvous circuits otherwise show a distinctive cell count and
+/// timing in their first moments; these cells blur that at a cost of a
+/// handful of cells per circuit. One instance per circuit (it counts).
+pub struct SetupPadding {
+    state: std::sync::Mutex<(u32, Instant)>,
+}
+
+impl SetupPadding {
+    /// 2 to 6 cells, the first within 300 ms.
+    pub fn new_random() -> Self {
+        use rand::Rng;
+        let mut r = rand::thread_rng();
+        let n = r.gen_range(2..=6);
+        let first = Duration::from_millis(r.gen_range(0..300));
+        Self::new(n, first)
+    }
+
+    pub fn new(count: u32, first_after: Duration) -> Self {
+        Self { state: std::sync::Mutex::new((count, Instant::now() + first_after)) }
+    }
+}
+
+impl PaddingScheduler for SetupPadding {
+    fn name(&self) -> &str { "hs-setup" }
+
+    fn should_pad_now(&self, now: Instant) -> PadDecision {
+        let (left, next) = *self.state.lock().unwrap();
+        if left == 0 { PadDecision::Never }
+        else if now >= next { PadDecision::Now }
+        else { PadDecision::SleepFor(next - now) }
+    }
+
+    fn on_real_cell(&self, _: Instant) {}
+
+    fn on_padding_cell(&self, now: Instant) {
+        use rand::Rng;
+        let mut st = self.state.lock().unwrap();
+        st.0 = st.0.saturating_sub(1);
+        st.1 = now + Duration::from_millis(rand::thread_rng().gen_range(20..300));
+    }
+}
+
 /// Naive constant-rate scheduler: emit one DROP cell every `interval`,
 /// regardless of real traffic.
 ///
@@ -241,6 +286,24 @@ impl PaddingScheduler for AdaptiveBurst {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn setup_padding_sends_its_cells_then_stops() {
+        let p = SetupPadding::new(3, Duration::ZERO);
+        let mut now = Instant::now();
+        let mut sent = 0;
+        for _ in 0..50 {
+            match p.should_pad_now(now) {
+                PadDecision::Now => { p.on_padding_cell(now); sent += 1; }
+                PadDecision::SleepFor(d) => now += d,
+                PadDecision::Never => break,
+            }
+        }
+        assert_eq!(sent, 3);
+        assert_eq!(p.should_pad_now(now + Duration::from_secs(60)), PadDecision::Never);
+        let r = SetupPadding::new_random();
+        assert!((2..=6).contains(&r.state.lock().unwrap().0));
+    }
+
     use super::*;
 
     #[test]

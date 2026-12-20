@@ -60,6 +60,32 @@ impl PhiNode {
         }
     }
 
+    /// May this relay open a new link to `next` to extend a circuit?
+    ///
+    /// Only to a relay listed in the signed consensus, and only at public
+    /// addresses. Otherwise any client could use a relay to reach hosts on
+    /// its private network or loopback, or to scan arbitrary addresses
+    /// (Tor: ExtendAllowPrivateAddresses 0). An isolated `--testnet` runs on
+    /// private addresses with no consensus, so it is exempt.
+    pub(super) async fn extend_target_allowed(
+        &self,
+        next: &crate::circuit::LinkSpec,
+    ) -> std::result::Result<(), String> {
+        if self.unsigned_testnet.load(Ordering::Relaxed) { return Ok(()); }
+        if !self.is_consensus_relay(&next.node_id).await {
+            return Err("target is not a relay in the consensus".into());
+        }
+        let addrs: Vec<std::net::SocketAddr> =
+            match tokio::net::lookup_host((next.host.as_str(), next.port)).await {
+                Ok(a) => a.collect(),
+                Err(e) => return Err(format!("cannot resolve {}: {e}", next.host)),
+            };
+        if addrs.is_empty() || addrs.iter().any(|a| crate::exit_policy::is_private(&a.ip())) {
+            return Err(format!("{} is not a public address", next.host));
+        }
+        Ok(())
+    }
+
     /// Live link read-tasks. Should always equal `all_peers().len()`; a
     /// standing excess means a socket is open that no peer entry owns.
     pub fn live_link_count(&self) -> usize {
@@ -96,6 +122,109 @@ impl PhiNode {
         }
     }
 
+    /// The entry guard for a new circuit: the first primary guard from the
+    /// persistent sample that is listed in `consensus`, isn't in `avoid`,
+    /// and isn't waiting out a retry delay after failing.
+    ///
+    /// Fails rather than falling back to a random relay when no primary is
+    /// usable. A fallback is exactly what an attacker who can make guards
+    /// look unreachable wants: every fresh draw is another relay that
+    /// learns the client's address (guard-spec section 4.9). The sample is
+    /// topped up from the consensus here if it is too thin, so a node that
+    /// hasn't run guard maintenance yet still has guards.
+    pub async fn entry_guard(
+        &self,
+        consensus: &crate::directory::ConsensusDocument,
+        avoid: &[String],
+    ) -> Result<crate::directory::PeerEntry> {
+        use crate::path_select::{eligible_for_position, Position};
+        let me = hex::encode(self.node_id());
+        let eligible: Vec<&crate::directory::PeerEntry> =
+            eligible_for_position(consensus, Position::Guard).into_iter()
+                .filter(|p| p.node_id_hex != me)
+                .collect();
+        let live: Vec<String> = eligible.iter().map(|p| p.node_id_hex.clone()).collect();
+        let now = crate::com::now_secs();
+        let added = {
+            let mut smp = self.guard_sample.write().unwrap();
+            let mut rng = rand::thread_rng();
+            smp.maybe_extend(&mut rng, &live, &live, now)
+        };
+        if added > 0 { self.save_guard_sample(); }
+
+        let primary = self.guard_sample.read().unwrap().primary(&live);
+        let waiting: std::collections::HashSet<String> = self.guard_mgr.list().into_iter()
+            .filter(|g| g.unreachable_since.is_some() && !g.should_try(now))
+            .map(|g| g.node_id)
+            .collect();
+        primary.iter()
+            .filter(|id| !avoid.contains(id) && !waiting.contains(*id))
+            .find_map(|id| eligible.iter().find(|p| &p.node_id_hex == id))
+            .map(|p| (*p).clone())
+            .ok_or_else(|| Error::Handshake(format!(
+                "no usable primary guard ({} primary, {} waiting to retry, {} avoided); \
+                 not falling back to an unsampled relay",
+                primary.len(), waiting.len(), avoid.len())))
+    }
+
+    /// The consensus to build circuits from.
+    ///
+    /// Normally only the verified, threshold-signed consensus. A node started
+    /// as an isolated test network (`unsigned_testnet`) with no signed
+    /// consensus instead gets a stand-in built from its connected peers,
+    /// every one flagged for every position. That stand-in trusts whatever
+    /// connected and the keys it claimed, which is why nothing else may use
+    /// it (dir-spec section 5: clients build circuits only from a consensus
+    /// signed by their authorities).
+    pub async fn circuit_consensus(&self)
+        -> std::result::Result<crate::directory::ConsensusDocument, String>
+    {
+        use crate::directory::{ConsensusDocument, PeerEntry, PeerFlags};
+        if let Some(c) = self.cached_consensus.read().await.clone() {
+            return Ok(c);
+        }
+        if !self.unsigned_testnet.load(Ordering::Relaxed) {
+            return Err("no signed consensus yet: check --trusted-authority and \
+                        --consensus-url (or start an isolated network with --testnet)".into());
+        }
+        let peers = self.peers_snapshot().await;
+        if peers.len() < 3 {
+            return Err(format!(
+                "testnet: no consensus and only {} peer(s); need at least 3 relays",
+                peers.len()));
+        }
+        let flags = (PeerFlags::STABLE | PeerFlags::FAST | PeerFlags::GUARD
+                     | PeerFlags::EXIT | PeerFlags::RUNNING | PeerFlags::VALID).bits();
+        let entry = |node_id: [u8; 32], host: String, port: u16, static_pub_hex: String| PeerEntry {
+            family:         String::new(),
+            node_id_hex:    hex::encode(node_id),
+            host, port, static_pub_hex, flags,
+            bandwidth_kbs:  1000,
+            // Every relay here has the EXIT flag; say what it accepts, or no
+            // client could pick it for a stream.
+            exit_policy_summary: "default".into(),
+        };
+        let mut peers: Vec<PeerEntry> = peers.iter()
+            .map(|p| entry(p.node_id, p.host.clone(), p.port, p.static_pub.clone()))
+            .collect();
+        // A signed consensus lists this relay too, so other nodes' choices
+        // that land on it (a service's intro point, say) resolve to its real
+        // key. Paths still exclude it by node id. Leaving it out made a
+        // client whose own relay was the intro point fall back to the
+        // service's intro key and fail every ntor handshake to itself.
+        peers.push(entry(self.node_id(), self.host.clone(), self.port,
+                         hex::encode(self.keypair.public_bytes())));
+        Ok(ConsensusDocument {
+            network_id:      "phinet-local".to_string(),
+            shared_random:   String::new(),
+            srv_commitments: Vec::new(),
+            valid_after:     0,
+            valid_until:     u64::MAX,
+            peers,
+            signatures:      Vec::new(),
+        })
+    }
+
     pub async fn register_hs(&self, name: &str) -> Arc<crate::hidden_service::HiddenService> {
         let cert = self.cert.read().unwrap().clone();
         self.hs_mgr.register(&cert, name).await
@@ -124,6 +253,7 @@ impl PhiNode {
     ) -> Result<crate::circuit_pool::PooledCircuit> {
         use crate::path_select::{select_path, PathError};
         let self_id = hex::encode(self.node_id());
+        let guard = self.entry_guard(consensus, &[]).await?;
         let path = {
             let mut rng = rand::thread_rng();
             // Redraw rather than exclude: a rendezvous point on the service's
@@ -133,7 +263,7 @@ impl PhiNode {
             // leave nothing to pick from.
             let mut chosen = None;
             for _ in 0..24 {
-                let p = select_path(&mut rng, consensus, &[self_id.clone()], None)
+                let p = select_path(&mut rng, consensus, &[self_id.clone()], Some(&guard))
                     .map_err(|PathError::InsufficientRelays(s)| Error::Handshake(
                         format!("circuit pool: {s}")))?;
                 let ok = match avoid_terminal_hex {
@@ -252,7 +382,9 @@ impl PhiNode {
     /// broadcast did.
     pub async fn responsible_hsdirs_for(&self, hs_id: &str) -> Option<Vec<String>> {
         use crate::directory::PeerFlags;
-        let doc = self.cached_consensus.read().await.as_ref()?.clone();
+        // The same document circuits are built from (on --testnet, the
+        // stand-in built from peers).
+        let doc = self.circuit_consensus().await.ok()?;
         let relays: Vec<String> = doc.peers.iter()
             .filter(|p| PeerFlags::from_bits_truncate(p.flags).contains(PeerFlags::RUNNING))
             .map(|p| p.node_id_hex.clone())
@@ -277,8 +409,7 @@ impl PhiNode {
         // a descriptor it cannot attribute to a service, and cannot link to
         // the same service next period. Clients derive the same blinded key
         // from the address they typed, so they still know exactly who to ask.
-        let ring_key = match hex::decode(hs_id).ok()
-            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        let ring_key = match crate::hs_identity::parse_hs_id(hs_id)
             .and_then(|pk| crate::hs_blind::blind_public(&pk, period, &salt))
         {
             Some(b) => hex::encode(b),
@@ -365,60 +496,27 @@ impl PhiNode {
         self.save_guard_sample();
     }
 
-    /// Give this relay the key it signs its descriptor with.
-    pub fn set_signing_key(&self, k: ed25519_dalek::SigningKey) {
-        *self.signing_key.write().unwrap() = Some(k);
-    }
-
-    /// This relay's own descriptor, signed — or `None` if no signing key was
-    /// configured (a client, or an older identity).
+    /// This relay's own descriptor, signed with its identity key.
+    ///
+    /// A client-only node has none: a descriptor announces a relay to the
+    /// authorities, and a client that sent one would be voted into the
+    /// public consensus under its own address.
     pub fn my_descriptor(&self) -> Option<crate::relay_desc::RelayDescriptor> {
-        let g = self.signing_key.read().unwrap();
-        let k = g.as_ref()?;
+        if self.client_only.load(Ordering::Relaxed) { return None; }
         Some(crate::relay_desc::build(
-            k,
+            &self.identity,
             self.node_id_hex(),
             self.host.clone(),
             self.port,
             hex::encode(self.keypair.public_bytes()),
-            self.family(),
+            self.family_key.read().unwrap().as_ref(),
             "default".to_string(),
             crate::com::now_secs(),
         ))
     }
 
-    /// Pin a peer's signing key, learned over a link the ΦNET handshake has
-    /// already authenticated.
-    ///
-    /// This is the only place a key becomes attributable to a node id. The
-    /// handshake proved the peer holds the cert and static key for that id —
-    /// only the real node can do that — so the signing key it presents here
-    /// is genuinely its own. Everything afterwards is checked against this.
-    ///
-    /// A node that presents a *different* key later is refused rather than
-    /// re-pinned: silently accepting a new key would make the pin decorative,
-    /// since impersonation is exactly what it exists to catch.
-    pub fn pin_signing_key(&self, node_id: [u8; 32], signing_pub_hex: String) -> bool {
-        let mut m = self.pinned_keys.write().unwrap();
-        match m.get(&node_id) {
-            Some(existing) if *existing != signing_pub_hex => {
-                warn!("node {} presented a different signing key than the one \
-                       pinned for it — refusing. Either it rotated keys (which \
-                       it may not do unilaterally) or something is impersonating it.",
-                      &hex::encode(node_id)[..12]);
-                false
-            }
-            Some(_) => true,
-            None => { m.insert(node_id, signing_pub_hex); true }
-        }
-    }
-
-    pub fn pinned_signing_key(&self, node_id: &[u8; 32]) -> Option<String> {
-        self.pinned_keys.read().unwrap().get(node_id).cloned()
-    }
-
-    /// Accept a descriptor if it verifies against the key we pinned.
-    /// Verify and store a relay descriptor.
+    /// Verify and store a relay descriptor. A descriptor is self-certifying:
+    /// its node id must be the hash of the key that signed it.
     ///
     /// Returns `true` only when the descriptor is NEW or CHANGED — that is the
     /// signal callers use to decide whether to gossip it onward. Returning true
@@ -431,30 +529,54 @@ impl PhiNode {
     /// against what we already hold makes the gossip terminate: a descriptor
     /// propagates once and then goes quiet until it genuinely changes.
     pub fn accept_descriptor(&self, d: crate::relay_desc::RelayDescriptor) -> bool {
-        let node_id: [u8; 32] = match hex::decode(&d.node_id_hex).ok()
-            .and_then(|v| v.try_into().ok()) {
-            Some(n) => n,
-            None => return false,
-        };
-        let pinned = self.pinned_signing_key(&node_id);
-        match crate::relay_desc::verify(&d, pinned.as_deref(), crate::com::now_secs()) {
+        match crate::relay_desc::verify(&d, crate::com::now_secs()) {
             Ok(()) => {
                 let mut map = self.descriptors.write().unwrap();
-                // Is this actually new information? Compare against the stored
-                // copy; an identical re-send is stored (refreshing it) but must
-                // NOT be re-gossiped, or the flood never stops.
-                let is_new_or_changed = match map.get(&d.node_id_hex) {
-                    Some(existing) => existing.signature_hex != d.signature_hex,
+                // Only a strictly newer descriptor is news. A relay re-signs
+                // its descriptor with a fresh `published` on every new link,
+                // so several versions circulate at once; treating "different
+                // signature" as news let an older version overwrite a newer
+                // one and be re-gossiped, and two versions then chased each
+                // other around the mesh indefinitely (thousands per second per
+                // node). Older or repeated versions are neither stored nor
+                // forwarded, so each version spreads once and then stops.
+                let newer = match map.get(&d.node_id_hex) {
+                    Some(existing) => d.published > existing.published,
                     None => true,
                 };
-                map.insert(d.node_id_hex.clone(), d);
-                is_new_or_changed
+                if newer {
+                    map.insert(d.node_id_hex.clone(), d);
+                }
+                newer
             }
             Err(e) => {
                 debug!("rejecting descriptor for {}: {:?}",
                        &d.node_id_hex[..12.min(d.node_id_hex.len())], e);
                 false
             }
+        }
+    }
+
+    /// Re-sign this relay's descriptor and send it to every peer, which
+    /// gossips it on. Also stored locally, so an authority's own scanner
+    /// sees its own relay the same way it sees everyone else's.
+    pub async fn republish_descriptor(&self) {
+        let Some(d) = self.my_descriptor() else { return };
+        self.accept_descriptor(d.clone());
+        for p in self.peer_conns().await {
+            p.try_send_msg(&Message::RelayDesc(d.clone()));
+        }
+    }
+
+    pub(super) async fn relay_desc_republish_loop(self: Arc<Self>) {
+        let every = Duration::from_secs(crate::relay_desc::REPUBLISH_SECS);
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(every) => {}
+                _ = self.shutdown.notified() => break,
+            }
+            if self.is_shutting_down() { break; }
+            self.republish_descriptor().await;
         }
     }
 
@@ -493,18 +615,21 @@ impl PhiNode {
         self.build_times.lock().unwrap().timeout()
     }
 
-    /// Declare which operator family this relay belongs to.
+    /// Put this relay in an operator family by giving it the family key.
     ///
-    /// Set it to the same string on every relay you run. Clients then refuse
-    /// to build a circuit through two of them, because two relays with one
-    /// operator provide one relay's worth of anonymity while looking like
-    /// two.
-    pub fn set_family(&self, f: String) {
-        *self.family.write().unwrap() = f;
+    /// Use the same key on every relay you run. Each relay's descriptor then
+    /// carries a certificate from that key, and clients refuse to build a
+    /// circuit through two of them, because two relays with one operator
+    /// provide one relay's worth of anonymity while looking like two.
+    pub fn set_family_key(&self, k: ed25519_dalek::SigningKey) {
+        *self.family_key.write().unwrap() = Some(k);
     }
 
+    /// This relay's family id (empty when it has no family key).
     pub fn family(&self) -> String {
-        self.family.read().unwrap().clone()
+        self.family_key.read().unwrap().as_ref()
+            .map(|k| crate::relay_desc::family_id(&k.verifying_key().to_bytes()))
+            .unwrap_or_default()
     }
 
     /// Dial a peer, with the future's type erased.
@@ -552,6 +677,9 @@ impl PhiNode {
                 let port = ls.port;
                 debug!("build_circuit: dialling guard {}:{}", host, port);
                 if let Err(e) = Arc::clone(&self).connect(&host, port).await {
+                    // Record it, so entry_guard moves to the next primary
+                    // instead of retrying a dead one on every circuit.
+                    self.guard_mgr.mark_failure(&ls.node_id);
                     return Err(Error::Handshake(format!(
                         "build_circuit: dial guard {}:{} failed: {}", host, port, e
                     )));
@@ -689,6 +817,7 @@ impl PhiNode {
 
         const MAX_SLEEP: Duration = Duration::from_secs(5);
         const MIN_SLEEP: Duration = Duration::from_millis(50);
+        let mut idle_polls = 0u32;
 
         loop {
             // Snapshot what we need from the circuit and drop the lock
@@ -707,7 +836,10 @@ impl PhiNode {
             // so the pump can pick up a scheduler that's swapped in
             // later via set_padding_scheduler. Sleep ~5s and re-check.
             if scheduler_name == "none" {
-                tokio::time::sleep(MAX_SLEEP).await;
+                // Short at first, so a scheduler installed just after the
+                // build (HS setup padding) starts while the circuit is new.
+                tokio::time::sleep(if idle_polls < 10 { MIN_SLEEP * 2 } else { MAX_SLEEP }).await;
+                idle_polls += 1;
                 continue;
             }
 
@@ -780,6 +912,15 @@ impl PhiNode {
         Ok(cid)
     }
 
+    /// The padding an HS circuit gets: the operator's scheduler if one is
+    /// set, otherwise prop 302-style setup padding, fresh per circuit.
+    pub(super) async fn hs_padding_for_circuit(&self) -> Arc<dyn crate::padding::PaddingScheduler> {
+        match self.hs_padding_scheduler.read().await.clone() {
+            Some(s) => s,
+            None => Arc::new(crate::padding::SetupPadding::new_random()),
+        }
+    }
+
     /// Build an HS-related circuit using layer-2 vanguards for hop 2.
     ///
     /// HS-related circuits include:
@@ -809,7 +950,7 @@ impl PhiNode {
         if candidate_path.len() < 2 {
             // Vanguards only matter for ≥2-hop circuits. Fall through
             // to regular build for trivial cases.
-            return Arc::clone(&self).build_circuit(candidate_path).await;
+            return Arc::clone(&self).build_circuit_with_padding(candidate_path, self.hs_padding_for_circuit().await).await;
         }
 
         let mut path = candidate_path.clone();
@@ -818,7 +959,12 @@ impl PhiNode {
         // have one, use it. If not, populate the vanguard set with
         // hop 2 (the originally-selected relay) so next time we have
         // a vanguard to pick from.
-        if let Some(vg) = self.vanguards.pick_layer2() {
+        // A vanguard that is already another hop on this path would make a
+        // relay extend to itself; build the candidate path unchanged instead.
+        let pick = self.vanguards.pick_layer2().filter(|vg| {
+            !path.iter().enumerate().any(|(i, h)| i != 1 && hex::encode(h.node_id) == vg.node_id_hex)
+        });
+        if let Some(vg) = pick {
             // Convert vanguard entry into LinkSpec
             let vg_node_id: [u8; 32] = match hex::decode(&vg.node_id_hex)
                 .ok().and_then(|v| v.try_into().ok())
@@ -828,7 +974,7 @@ impl PhiNode {
                     tracing::warn!("vanguard has malformed node_id, falling back to candidate");
                     // Fall through to populating with the candidate
                     self.populate_vanguard(&path[1]);
-                    return Arc::clone(&self).build_circuit(path).await;
+                    return Arc::clone(&self).build_circuit_with_padding(path, self.hs_padding_for_circuit().await).await;
                 }
             };
             let vg_static_pub: [u8; 32] = match hex::decode(&vg.static_pub_hex)
@@ -837,21 +983,14 @@ impl PhiNode {
                 Some(b) => b,
                 None => {
                     self.populate_vanguard(&path[1]);
-                    return Arc::clone(&self).build_circuit(path).await;
+                    return Arc::clone(&self).build_circuit_with_padding(path, self.hs_padding_for_circuit().await).await;
                 }
             };
 
-            // Verify the vanguard is reachable as a peer. If not,
-            // mark it unreachable and fall back.
-            let connected = self.peers.read().await.contains_key(&vg_node_id);
-            if !connected {
-                tracing::debug!("vanguard {} not connected, marking unreachable",
-                    &vg.node_id_hex[..8]);
-                self.vanguards.mark_unreachable(&vg.node_id_hex);
-                self.populate_vanguard(&path[1]);
-                return Arc::clone(&self).build_circuit(path).await;
-            }
-
+            // No direct link to the vanguard is needed, or wanted: hop 2 is
+            // reached by EXTEND through the guard, and only the guard should
+            // ever see this node's address. Whether the vanguard is up is
+            // learned from the build itself (marked unreachable on failure).
             tracing::debug!("HS circuit using vanguard {} for hop 2",
                 &vg.node_id_hex[..8]);
             path[1] = crate::circuit::LinkSpec {
@@ -862,7 +1001,7 @@ impl PhiNode {
             };
 
             // Build, then mark vanguard as used on success
-            let result = Arc::clone(&self).build_circuit(path).await;
+            let result = Arc::clone(&self).build_circuit_with_padding(path, self.hs_padding_for_circuit().await).await;
             if result.is_ok() {
                 self.vanguards.mark_used(&vg.node_id_hex);
             } else {
@@ -874,7 +1013,7 @@ impl PhiNode {
         // No vanguards populated yet — use candidate path as-is and
         // populate the vanguard set with hop 2 for next time.
         self.populate_vanguard(&path[1]);
-        Arc::clone(&self).build_circuit(path).await
+        Arc::clone(&self).build_circuit_with_padding(path, self.hs_padding_for_circuit().await).await
     }
 
     pub(super) fn populate_vanguard(&self, hop: &crate::circuit::LinkSpec) {
@@ -955,6 +1094,7 @@ impl PhiNode {
                     intro_node_id: hex::decode(&descriptor.intro_node_id)
                         .ok().and_then(|v| v.try_into().ok())
                         .unwrap_or([0u8; 32]),
+                    pow: descriptor.pow.clone(),
                 }))
             }
             Some(block) => {
@@ -981,6 +1121,7 @@ impl PhiNode {
                                 intro_node_id: hex::decode(&intro_secret.intro_node_id)
                                     .ok().and_then(|v| v.try_into().ok())
                                     .unwrap_or([0u8; 32]),
+                                pow: descriptor.pow.clone(),
                             }));
                         }
                         None => continue, // try next secret
@@ -1003,6 +1144,7 @@ impl PhiNode {
     /// Tear down an origin circuit. Sends DESTROY upstream and removes
     /// local state.
     pub async fn destroy_circuit(&self, cid: crate::circuit::CircuitId) -> Result<()> {
+        self.hs_streams.write().await.remove(&cid);
         use crate::circuit::{Cell, CellCommand};
 
         let guard_peer = {

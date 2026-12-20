@@ -100,8 +100,9 @@ bitflags::bitflags! {
         const EXIT   = 1 << 3;
         /// Currently the peer is responsive on its advertised port.
         const RUNNING = 1 << 4;
-        /// Authority has verified the peer's identity vs. the
-        /// embedded static_pub via a fresh ntor handshake recently.
+        /// The listed static_pub is the one the relay proved to the
+        /// measuring authority: signed by its identity key in the link
+        /// handshake, then used for a successful ntor CREATE.
         const VALID  = 1 << 5;
     }
 }
@@ -120,9 +121,11 @@ pub struct PeerEntry {
     pub static_pub_hex: String,
     /// Bitflags from `PeerFlags`.
     pub flags:         u32,
-    /// Median observed bandwidth in kilobytes/sec — used as a weight
-    /// in path selection so high-bandwidth peers carry proportionally
-    /// more circuits.
+    /// Path-selection weight: the median across authorities of each one's
+    /// measurement relative to the network mean, where 1000 is a relay at
+    /// the mean (see `phinet_bwscanner::scale_to_network_mean`). Despite the
+    /// name it isn't KB/s; the field keeps its name so the wire format and
+    /// signatures don't change.
     pub bandwidth_kbs: u32,
     /// Compact summary of the peer's exit policy: empty for non-exit,
     /// "default" for the standard exit policy, or a custom encoding
@@ -751,6 +754,14 @@ fn build_consensus_inner(network_id: &str, votes: &[AuthorityVote]) -> Consensus
         }
     }
 
+    // A relay is listed only when more than half of the voting authorities
+    // list it (dir-spec §3.8). Without this, one authority could put any
+    // relay it liked into the consensus by naming it in its own vote, and
+    // now that relays announce themselves to authorities, that would include
+    // a relay only that authority has ever heard from.
+    let voters = votes.len();
+    by_id.retain(|_, obs| obs.len() * 2 > voters);
+
     let mut merged: Vec<PeerEntry> = by_id.into_iter().map(|(node_id, observations)| {
         let n = observations.len();
         // host/port/static_pub: majority vote with lex tiebreak
@@ -1148,6 +1159,24 @@ mod tests {
             "FAST should be set (majority)");
         assert!(p.flags & PeerFlags::EXIT.bits() == 0,
             "EXIT should NOT be set (minority)");
+    }
+
+    #[test]
+    fn a_relay_only_a_minority_of_authorities_list_is_left_out() {
+        let auths: Vec<_> = (0..3).map(|_| DirectoryAuthority::generate("net")).collect();
+        let votes: Vec<_> = auths.iter().enumerate().map(|(i, a)| {
+            let mut peers = vec![fake_peer("aa", "h", 1, 100, 0)];
+            if i == 0 { peers.push(fake_peer("bb", "h", 2, 100, 0)); }      // 1 of 3
+            if i < 2  { peers.push(fake_peer("cc", "h", 3, 100, 0)); }      // 2 of 3
+            a.vote(1000, 2000, peers)
+        }).collect();
+        let ids: Vec<String> = build_consensus("net", &votes).peers.into_iter()
+            .map(|p| p.node_id_hex).collect();
+        assert_eq!(ids, ["aa", "cc"]);
+        // Two voters: listed by both or not at all.
+        let ids: Vec<String> = build_consensus("net", &votes[..2]).peers.into_iter()
+            .map(|p| p.node_id_hex).collect();
+        assert_eq!(ids, ["aa", "cc"]);
     }
 
     #[test]

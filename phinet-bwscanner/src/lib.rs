@@ -21,11 +21,85 @@
 //! attestations from a *third party* (the authority running the
 //! scanner) so the consensus doesn't depend on relay self-reports.
 
-use phinet_core::directory::{AuthorityVote, DirectoryAuthority, PeerEntry, PeerFlags};
+pub mod flags;
+
+use phinet_core::directory::{AuthorityVote, DirectoryAuthority, PeerEntry};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
+
+/// The relays this authority votes on: what the relays themselves declared
+/// in signed descriptors, plus the relays already in the consensus.
+///
+/// Votes used to re-measure the served consensus and nothing else, so a new
+/// relay could only enter through a hand-built genesis, and a relay's
+/// address and keys came from whatever the consensus already said. Now a
+/// relay announces itself (dir-spec §2): any relay whose descriptor verifies
+/// is a candidate, and where a descriptor exists its address, ntor key,
+/// family and exit policy are taken from what the relay signed. Measurement
+/// still decides whether it runs, and flag history whether it's trusted.
+///
+/// Relays in the consensus with no fresh descriptor stay candidates so a
+/// gossip gap doesn't empty the network; they keep their listed fields.
+pub fn candidates(
+    consensus: &[PeerEntry],
+    descriptors: &[phinet_core::relay_desc::RelayDescriptor],
+    now: u64,
+) -> Vec<PeerEntry> {
+    let mut by_id: HashMap<String, PeerEntry> = consensus.iter()
+        .map(|p| (p.node_id_hex.clone(), p.clone())).collect();
+    // Newest valid descriptor per relay.
+    let mut best: HashMap<&str, &phinet_core::relay_desc::RelayDescriptor> = HashMap::new();
+    for d in descriptors {
+        if let Err(e) = phinet_core::relay_desc::verify(d, now) {
+            tracing::debug!("ignoring descriptor for {}: {:?}",
+                &d.node_id_hex[..12.min(d.node_id_hex.len())], e);
+            continue;
+        }
+        let keep = best.get(d.node_id_hex.as_str()).map_or(true, |b| d.published > b.published);
+        if keep { best.insert(d.node_id_hex.as_str(), d); }
+    }
+    for d in best.into_values() {
+        let e = by_id.entry(d.node_id_hex.clone()).or_insert_with(|| PeerEntry {
+            node_id_hex: d.node_id_hex.clone(),
+            host: String::new(), port: 0, static_pub_hex: String::new(),
+            flags: 0, bandwidth_kbs: 0,
+            exit_policy_summary: String::new(), family: String::new(),
+        });
+        e.host = d.host.clone();
+        e.port = d.port;
+        e.static_pub_hex = d.static_pub_hex.clone();
+        e.family = d.family.clone();
+        e.exit_policy_summary = d.exit_policy_summary.clone();
+    }
+    let mut out: Vec<PeerEntry> = by_id.into_values().collect();
+    out.sort_by(|a, b| a.node_id_hex.cmp(&b.node_id_hex));
+    out
+}
+
+/// What one relay's weight is when it measures exactly the network mean.
+pub const WEIGHT_AT_MEAN: u32 = 1000;
+
+/// Turn this authority's raw measurements into consensus weights: each
+/// relay's speed relative to the mean of the relays it reached, times
+/// `WEIGHT_AT_MEAN`.
+///
+/// Raw KB/s depends on where the scanner sits. An authority on a slow link
+/// measures every relay slowly, one on a fast link measures them all fast,
+/// and the median the consensus takes across authorities then mixes two
+/// scales. What a client needs is each relay's share of the traffic, which
+/// every vantage point agrees on even when their absolute numbers don't.
+/// That's the ratio sbws and TorFlow vote (bandwidth-file-spec).
+pub fn scale_to_network_mean(raw: &HashMap<String, u32>) -> HashMap<String, u32> {
+    let up: Vec<(&String, u32)> = raw.iter().filter(|(_, &b)| b > 0).map(|(k, &b)| (k, b)).collect();
+    if up.is_empty() { return HashMap::new(); }
+    let mean = up.iter().map(|(_, b)| *b as f64).sum::<f64>() / up.len() as f64;
+    up.into_iter().map(|(k, b)| {
+        let w = (b as f64 / mean * WEIGHT_AT_MEAN as f64).round().max(1.0);
+        (k.clone(), w.min(u32::MAX as f64) as u32)
+    }).collect()
+}
 
 /// Configuration for a scan run.
 #[derive(Clone, Debug)]
@@ -75,9 +149,37 @@ pub trait MeasurementTransport: Send + Sync {
 /// service directory ring, since that's what consumes the value.
 pub fn current_period() -> u64 { phinet_core::hs_identity::current_epoch() }
 
+/// Where this authority keeps its per-relay uptime history. Tests get a
+/// file of their own, as for the SRV state.
+fn history_path() -> std::path::PathBuf {
+    #[cfg(test)]
+    {
+        // Per test thread too, so concurrent tests don't share a history.
+        let t = std::thread::current();
+        let name = t.name().unwrap_or("t").replace("::", "-");
+        return std::env::temp_dir()
+            .join(format!("phinet-bwscanner-test-{}", std::process::id()))
+            .join(format!("relay_history-{name}.json"));
+    }
+    #[allow(unreachable_code)]
+    phinet_core::store::identity_path()
+        .parent().map(|d| d.join("relay_history.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("relay_history.json"))
+}
+
 /// Where this authority keeps the value it has committed to but not yet
 /// revealed.
 fn srv_state_path() -> std::path::PathBuf {
+    // Tests run scans too, and the real path is a live authority's commitment
+    // state: `cargo test` on an authority host would overwrite it and cost
+    // that authority its next reveal. Tests get a file of their own.
+    #[cfg(test)]
+    {
+        return std::env::temp_dir()
+            .join(format!("phinet-bwscanner-test-{}", std::process::id()))
+            .join("srv_pending.json");
+    }
+    #[allow(unreachable_code)]
     phinet_core::store::identity_path()
         .parent().map(|d| d.join("srv_pending.json"))
         .unwrap_or_else(|| std::path::PathBuf::from("srv_pending.json"))
@@ -112,9 +214,14 @@ struct SrvPending {
 /// commitment for the second. It only *advances* — turning next period's
 /// value into this period's — when the clock has actually moved on.
 fn srv_contribution(authority_pub_hex: &str, period: u64) -> (String, String) {
+    srv_contribution_at(&srv_state_path(), authority_pub_hex, period)
+}
+
+/// `srv_contribution` with the state file given explicitly, so tests don't
+/// have to point the process-wide HOME at a temp dir.
+fn srv_contribution_at(path: &std::path::Path, authority_pub_hex: &str, period: u64) -> (String, String) {
     use phinet_core::shared_random as srv;
 
-    let path = srv_state_path();
     let mut st: SrvPending = std::fs::read_to_string(&path).ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
@@ -155,6 +262,7 @@ fn srv_contribution(authority_pub_hex: &str, period: u64) -> (String, String) {
     let commitment = srv::commit(authority_pub_hex, &next_bytes, period + 1);
 
     if let Ok(j) = serde_json::to_string_pretty(&st) {
+        if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
         let _ = std::fs::write(&path, j);
         #[cfg(unix)]
         {
@@ -201,39 +309,39 @@ impl Scanner {
         let valid_after = (now / epoch) * epoch;
         let valid_until = valid_after + epoch + self.config.vote_window_secs;
 
+        // Flags come from this authority's history of each relay, not from
+        // one scan (see `flags`).
+        let hist_path = history_path();
+        let mut history = flags::HistoryStore::load(&hist_path);
+        let mut bw: HashMap<String, u32> = HashMap::new();
+        for p in relays {
+            let ok = measurements.get(&p.node_id_hex).map_or(false, |m| m.success);
+            history.observe(&p.node_id_hex, ok, now);
+            if ok { bw.insert(p.node_id_hex.clone(), measurements[&p.node_id_hex].bw_kbs); }
+        }
+        history.prune(now);
+        let assigned = flags::assign(relays, &bw, &history, now);
+        if let Err(e) = history.save(&hist_path) {
+            tracing::warn!("could not save relay history to {}: {e}", hist_path.display());
+        }
+
+        // Leave out a relay that failed this scan and wasn't already listed
+        // as running: an address that announced itself but can't be reached
+        // doesn't belong in a public list (dir-spec: authorities list the
+        // relays they believe are running).
+        let running = phinet_core::directory::PeerFlags::RUNNING.bits();
+        let relays: Vec<&PeerEntry> = relays.iter().filter(|p| {
+            measurements.get(&p.node_id_hex).map_or(false, |m| m.success) || p.flags & running != 0
+        }).collect();
+        let weights = scale_to_network_mean(&bw);
         let mut peers: Vec<PeerEntry> = relays.iter().map(|p| {
-            let m = measurements.get(&p.node_id_hex);
-            let measured_bw = m.map(|m| m.bw_kbs).unwrap_or(0);
-
-            // A reachable, measured relay *earns* its flags. Previously this
-            // only toggled RUNNING, so a consensus that had degraded to
-            // RUNNING-only stayed that way forever (the vote scans the served
-            // consensus, re-adds only RUNNING, and re-emits the minimal set) —
-            // leaving no GUARD/EXIT-eligible relay and breaking circuit build.
-            let mut flags = PeerFlags::from_bits_truncate(p.flags);
-            match m {
-                Some(m) if m.success => {
-                    // Reachable with a real bandwidth measurement → grant the
-                    // core relay flags. EXIT is granted too: in this network
-                    // every operator relay is willing to serve as an exit.
-                    flags |= PeerFlags::RUNNING | PeerFlags::VALID
-                           | PeerFlags::STABLE  | PeerFlags::FAST
-                           | PeerFlags::GUARD   | PeerFlags::EXIT;
-                }
-                _ => {
-                    // Unreachable → not RUNNING, and not usable as a hop.
-                    flags.remove(PeerFlags::RUNNING);
-                    flags.remove(PeerFlags::GUARD);
-                    flags.remove(PeerFlags::EXIT);
-                }
-            }
-
+            let measured_bw = weights.get(&p.node_id_hex).copied().unwrap_or(0);
             PeerEntry {
                 node_id_hex:    p.node_id_hex.clone(),
                 host:           p.host.clone(),
                 port:           p.port,
                 static_pub_hex: p.static_pub_hex.clone(),
-                flags:          flags.bits(),
+                flags:          assigned.get(&p.node_id_hex).copied().unwrap_or(p.flags),
                 bandwidth_kbs:  measured_bw,
                 exit_policy_summary: p.exit_policy_summary.clone(),
                 // Carried through from what the relay reports about itself.
@@ -316,6 +424,7 @@ fn median_measurement(samples: Vec<RelayMeasurement>, node_id: &str) -> RelayMea
 #[cfg(test)]
 mod tests {
     use super::*;
+    use phinet_core::directory::PeerFlags;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::collections::HashSet;
@@ -365,6 +474,101 @@ mod tests {
         }
     }
 
+    fn signed(k: &ed25519_dalek::SigningKey, host: &str, published: u64)
+        -> phinet_core::relay_desc::RelayDescriptor
+    {
+        let id = hex::encode(phinet_core::identity::node_id(&k.verifying_key().to_bytes()));
+        phinet_core::relay_desc::build(k, id, host.into(), 7701, "cd".repeat(32),
+            None, "accept *:443".into(), published)
+    }
+
+    #[test]
+    fn candidates_take_what_the_relay_signed_and_admit_newcomers() {
+        let now = 1_800_000_000;
+        let old_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let new_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+        let old = signed(&old_key, "198.51.100.7", now - 60);
+        let listed = PeerEntry { node_id_hex: old.node_id_hex.clone(), ..peer("x") };
+        let fresh = signed(&new_key, "198.51.100.8", now - 60);
+
+        // A forged copy (another relay's id, signed by a different key) and
+        // an expired one are ignored.
+        let mut forged = signed(&new_key, "203.0.113.66", now - 30);
+        forged.node_id_hex = old.node_id_hex.clone();
+        let stale = signed(&old_key, "203.0.113.67",
+            now - phinet_core::relay_desc::DESC_LIFETIME_SECS - 10);
+
+        let c = candidates(&[listed.clone()], &[old.clone(), fresh.clone(), forged, stale], now);
+        assert_eq!(c.len(), 2, "the listed relay and the newcomer");
+        let a = c.iter().find(|p| p.node_id_hex == old.node_id_hex).unwrap();
+        assert_eq!(a.host, "198.51.100.7", "address from the relay's own descriptor");
+        assert_eq!(a.port, 7701);
+        assert_eq!(a.static_pub_hex, "cd".repeat(32));
+        assert_eq!(a.exit_policy_summary, "accept *:443");
+        assert_eq!(a.flags, listed.flags, "flags are the authority's, not the relay's");
+        let b = c.iter().find(|p| p.node_id_hex == fresh.node_id_hex).unwrap();
+        assert_eq!(b.host, "198.51.100.8");
+        assert_eq!(b.flags, 0);
+
+        // With no descriptors, the consensus is voted on as before.
+        assert_eq!(candidates(&[listed.clone()], &[], now), vec![listed]);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_newcomer_is_left_out_of_the_vote() {
+        let mut newcomer = peer("dd");
+        newcomer.flags = 0;
+        let mut unreachable = HashSet::new();
+        unreachable.insert("dd".to_string());
+        unreachable.insert("ee".to_string());
+        let transport = MockTransport {
+            observations: [("aa".to_string(), 500)].into_iter().collect(),
+            unreachable, calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let scanner = Scanner::new(Box::new(transport), ScanConfig::default());
+        let auth = DirectoryAuthority::generate("phinet-test");
+        // "ee" was listed as running and failed this once: it stays listed
+        // (and loses RUNNING through its history), as before.
+        let vote = scanner.run(&[peer("aa"), newcomer, peer("ee")], &auth).await;
+        let ids: Vec<&str> = vote.peers.iter().map(|p| p.node_id_hex.as_str()).collect();
+        assert_eq!(ids, ["aa", "ee"]);
+    }
+
+    /// Two authorities whose links differ tenfold vote the same weights.
+    #[tokio::test]
+    async fn weights_are_relative_to_the_network_not_the_scanner() {
+        let vote_with = |scale: u32| async move {
+            let transport = MockTransport {
+                observations: [("aa", 100), ("bb", 300), ("cc", 200)].into_iter()
+                    .map(|(k, v)| (k.to_string(), v * scale)).collect(),
+                unreachable: HashSet::new(), calls: Arc::new(AtomicUsize::new(0)),
+            };
+            let scanner = Scanner::new(Box::new(transport), ScanConfig::default());
+            let auth = DirectoryAuthority::generate("phinet-test");
+            scanner.run(&[peer("aa"), peer("bb"), peer("cc")], &auth).await
+                .peers.into_iter().map(|p| p.bandwidth_kbs).collect::<Vec<_>>()
+        };
+        let slow = vote_with(1).await;
+        assert_eq!(slow, [500, 1500, 1000]);
+        assert_eq!(vote_with(10).await, slow);
+    }
+
+    /// Scans in tests must not write the real authority state file.
+    #[tokio::test]
+    async fn tests_never_touch_the_real_srv_state() {
+        let real_dir = phinet_core::store::identity_path().parent().unwrap().to_path_buf();
+        assert!(!srv_state_path().starts_with(&real_dir),
+            "test scans would write {}", srv_state_path().display());
+        let transport = MockTransport {
+            observations: HashMap::new(), unreachable: HashSet::new(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let scanner = Scanner::new(Box::new(transport), ScanConfig::default());
+        let auth = DirectoryAuthority::generate("phinet-test");
+        let _ = scanner.run(&[], &auth).await;
+        assert!(srv_state_path().exists(), "the scan should have used the test path");
+    }
+
     #[tokio::test]
     async fn scan_produces_signed_vote_with_measured_bandwidths() {
         let mut obs = HashMap::new();
@@ -384,8 +588,9 @@ mod tests {
         phinet_core::directory::verify_vote(&vote).expect("vote must self-verify");
         let aaaa = vote.peers.iter().find(|p| p.node_id_hex == "aaaa").unwrap();
         let bbbb = vote.peers.iter().find(|p| p.node_id_hex == "bbbb").unwrap();
-        assert_eq!(aaaa.bandwidth_kbs, 1500);
-        assert_eq!(bbbb.bandwidth_kbs, 2500);
+        // Weights relative to the mean of the two (2000 KB/s).
+        assert_eq!(aaaa.bandwidth_kbs, 750);
+        assert_eq!(bbbb.bandwidth_kbs, 1250);
     }
 
     #[tokio::test]
@@ -407,6 +612,34 @@ mod tests {
         let bbbb = vote.peers.iter().find(|p| p.node_id_hex == "bbbb").unwrap();
         assert_eq!(bbbb.bandwidth_kbs, 0);
         assert!(bbbb.flags & PeerFlags::RUNNING.bits() == 0);
+    }
+
+    /// The scanner keeps history between runs: a relay that appears in a
+    /// network whose other relays it has watched for ten days doesn't get
+    /// GUARD from one good scan (it used to).
+    #[tokio::test]
+    async fn one_good_scan_doesnt_make_a_new_relay_a_guard() {
+        let path = history_path();
+        let mut h = flags::HistoryStore::default();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        for i in 0..=240u64 {
+            for id in ["aaaa", "bbbb", "cccc"] { h.observe(id, true, now - (240 - i) * 3600); }
+        }
+        h.save(&path).unwrap();
+
+        let mut obs = HashMap::new();
+        for id in ["aaaa", "bbbb", "cccc", "newr"] { obs.insert(id.to_string(), 3000); }
+        let scanner = Scanner::new(Box::new(MockTransport {
+            observations: obs, unreachable: HashSet::new(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }), ScanConfig { passes: 1, ..Default::default() });
+        let relays = vec![peer("aaaa"), peer("bbbb"), peer("cccc"), peer("newr")];
+        let vote = scanner.run(&relays, &DirectoryAuthority::generate("phinet-test")).await;
+        let f = |id: &str| vote.peers.iter().find(|p| p.node_id_hex == id).unwrap().flags;
+        assert!(f("aaaa") & PeerFlags::GUARD.bits() != 0);
+        assert!(f("newr") & PeerFlags::GUARD.bits() == 0, "first scan must not grant GUARD");
+        assert!(f("newr") & PeerFlags::RUNNING.bits() != 0);
+        assert!(flags::HistoryStore::load(&path).relays.contains_key("newr"), "history saved");
     }
 
     #[tokio::test]
@@ -529,10 +762,15 @@ mod srv_idempotency_tests {
     use phinet_core::shared_random as srv;
 
     // Drive srv_contribution against a temp state file, simulating the clock.
+    //
+    // The state file is passed in, not found through HOME. These tests used
+    // to point the process-wide HOME at their temp dir, and the scanner tests
+    // running in parallel call `Scanner::run`, which writes the SRV state for
+    // the real current period to $HOME. Whenever that write landed in a temp
+    // dir mid-test, the test's state jumped to the real period and the
+    // period-101 reveal came back empty.
     fn run(dir: &std::path::Path, auth: &str, period: u64) -> (String, String) {
-        // srv_state_path() derives from identity_path(); point HOME at dir.
-        std::env::set_var("HOME", dir);
-        srv_contribution(auth, period)
+        srv_contribution_at(&dir.join(".phinet").join("srv_pending.json"), auth, period)
     }
 
     #[test]

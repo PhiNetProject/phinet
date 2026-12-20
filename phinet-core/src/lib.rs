@@ -5,6 +5,7 @@
 //! DHT, hidden services, and message board for the ΦNET overlay network.
 
 pub mod cert;
+pub mod identity;
 pub mod crypto;
 pub mod ntor;
 pub mod pow;
@@ -20,6 +21,7 @@ pub mod circuit_sched;
 pub mod circuit_timing;
 pub mod rendezvous;
 pub mod hs_identity;
+pub mod hs_desc;
 pub mod hs_blind;
 pub mod hsdir_ring;
 pub mod guard_sample;
@@ -38,6 +40,7 @@ pub mod board;
 pub mod node;
 pub mod directory;
 pub mod transport;
+pub mod link_tls;
 pub mod path_bias;
 pub mod path_select;
 pub mod consensus_fetch;

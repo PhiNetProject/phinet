@@ -45,6 +45,23 @@ pub struct IntroRequest {
     pub queued_at: u64,
 }
 
+/// Where a service's introduction point lives: an ordinary relay, reached
+/// by an anonymous circuit the service built and keeps open.
+///
+/// The service never publishes its own address. Clients only learn this
+/// relay, ask it to pass an INTRODUCE1 along, and it forwards the cell
+/// down the service's circuit without knowing where that circuit ends
+/// (rend-spec-v3 §3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntroPoint {
+    /// The service's own circuit whose terminal hop is the intro relay.
+    pub cid:     crate::circuit::CircuitId,
+    /// The intro relay's node id, host and port, as listed in the consensus.
+    pub node_id: [u8; 32],
+    pub host:    String,
+    pub port:    u16,
+}
+
 pub struct HiddenService {
     pub hs_id:     String,
     pub name:      String,
@@ -66,6 +83,15 @@ pub struct HiddenService {
     /// current epoch. `None` until the service has been published at
     /// least once.
     pub published_endpoint: RwLock<Option<(String, u16)>>,
+    /// The live introduction point, once the service has stood one up.
+    pub intro_point: RwLock<Option<IntroPoint>>,
+    /// PoW seeds published in descriptors (prop 327), newest first; the
+    /// previous one is kept so clients holding an older descriptor still
+    /// get credit for their work.
+    pow_seeds:     Mutex<Vec<crate::pow_effort::PowParams>>,
+    /// The effort this service currently asks for. 0 when it isn't under
+    /// load; raised by the node when its introduction queue fills.
+    pub pow_suggested: std::sync::atomic::AtomicU32,
 }
 
 #[allow(dead_code)]
@@ -100,6 +126,9 @@ impl HiddenService {
             rendezvous:  RwLock::new(HashMap::new()),
             identity,
             published_endpoint: RwLock::new(None),
+            intro_point: RwLock::new(None),
+            pow_seeds:   Mutex::new(Vec::new()),
+            pow_suggested: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -125,6 +154,9 @@ impl HiddenService {
             rendezvous:  RwLock::new(HashMap::new()),
             identity,
             published_endpoint: RwLock::new(None),
+            intro_point: RwLock::new(None),
+            pow_seeds:   Mutex::new(Vec::new()),
+            pow_suggested: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -141,6 +173,7 @@ impl HiddenService {
             sig:          String::new(),
             blinded_pub:  String::new(),
             client_auth:  None,
+            pow: None,
         }
     }
 
@@ -187,7 +220,72 @@ impl HiddenService {
             sig:          String::new(),
             blinded_pub:  String::new(),
             client_auth:  Some(block),
+            pow: None,
         })
+    }
+
+    /// The secret half of `intro_pub`. INTRODUCE2 cells are encrypted to
+    /// `intro_pub`, and the rendezvous handshake is keyed by it, so the
+    /// service needs this to answer a client.
+    pub(crate) fn intro_secret(&self) -> &StaticSecret { &self.intro_secret }
+
+    /// The descriptor for a service introduced at `ip`.
+    ///
+    /// The intro fields name the relay, never this node: its node id, host
+    /// and port are public consensus data. `intro_pub` is the service's own
+    /// introduction key, which says nothing about where the service runs.
+    /// With `client_pubs` empty the intro fields are in the clear; otherwise
+    /// they are encrypted to those clients.
+    pub fn descriptor_for_intro(
+        &self,
+        ip: &IntroPoint,
+        client_pubs: &[[u8; 32]],
+    ) -> Result<HsDescriptor> {
+        if client_pubs.is_empty() {
+            let mut d = self.descriptor(Some(&ip.host), Some(ip.port));
+            d.intro_node_id = hex::encode(ip.node_id);
+            d.pow = Some(self.pow_params());
+            return Ok(d);
+        }
+        use crate::client_auth::{encrypt_intro_for_clients, IntroPointSecret};
+        let intro = IntroPointSecret {
+            intro_pub:     hex::encode(self.intro_pub.as_bytes()),
+            intro_host:    Some(ip.host.clone()),
+            intro_port:    Some(ip.port),
+            intro_node_id: hex::encode(ip.node_id),
+        };
+        let block = encrypt_intro_for_clients(&intro, client_pubs)?;
+        let mut d = self.descriptor_with_client_auth(None, None, client_pubs)?;
+        d.client_auth = Some(block);
+        d.pow = Some(self.pow_params());
+        Ok(d)
+    }
+
+    /// The PoW parameters to put in the next descriptor. The seed is kept
+    /// for half its lifetime and replaced sooner if the asked-for effort
+    /// changed.
+    pub fn pow_params(&self) -> crate::pow_effort::PowParams {
+        use std::sync::atomic::Ordering;
+        let now = crate::com::now_secs();
+        let want = self.pow_suggested.load(Ordering::Relaxed);
+        let mut seeds = self.pow_seeds.lock().unwrap();
+        let reuse = seeds.first().map_or(false, |p| p.suggested_effort == want
+            && now.saturating_sub(p.issued_at) < crate::pow_effort::CHALLENGE_LIFETIME_SECS / 2);
+        if !reuse {
+            seeds.insert(0, crate::pow_effort::PowParams::new(want, now));
+            seeds.truncate(2);
+        }
+        seeds[0].clone()
+    }
+
+    /// The effort a client's solution proves against one of our current
+    /// seeds; 0 for none, a stale seed, or a bad solution. Nothing is
+    /// refused for being cheap: it only decides queue order.
+    pub fn pow_effort_of(&self, sol: &crate::pow_effort::PowSolution) -> u32 {
+        let now = crate::com::now_secs();
+        self.pow_seeds.lock().unwrap().iter()
+            .find_map(|p| crate::pow_effort::verify(p, sol, now).ok())
+            .unwrap_or(0)
     }
 
     pub fn issue_puzzle(&self) -> IntroPuzzle {
@@ -369,14 +467,38 @@ mod tests {
     fn cert() -> PhiCert { PhiCert::generate(CertBits::B256).unwrap() }
 
     #[test]
-    fn hs_id_is_64_hex() {
-        // hs_id is now derived from the HS's Ed25519 identity key:
-        // SHA-256(tag || pub) → 32 bytes → 64 hex chars. Previously
-        // this was BLAKE2b(cert ‖ nonce ‖ name)[..20] → 40 hex.
+    fn pow_seeds_score_work_and_rotate_when_the_ask_changes() {
+        use std::sync::atomic::Ordering;
+        let hs = HiddenService::new(&cert(), "powsvc");
+        let p0 = hs.pow_params();
+        assert_eq!(p0.suggested_effort, 0);
+        assert_eq!(hs.pow_params(), p0, "same ask, same seed");
+
+        hs.pow_suggested.store(200, Ordering::Relaxed);
+        let p1 = hs.pow_params();
+        assert_ne!(p1.seed_hex, p0.seed_hex);
+        let sol = crate::pow_effort::solve(&p1, 200, Some(1_000_000)).unwrap();
+        assert_eq!(hs.pow_effort_of(&sol), 200);
+        // A client still holding the previous descriptor gets credit too.
+        let old = crate::pow_effort::solve(&p0, 50, Some(1_000_000)).unwrap();
+        assert_eq!(hs.pow_effort_of(&old), 50);
+        // Work against someone else's seed proves nothing.
+        let other = crate::pow_effort::PowParams::new(200, crate::com::now_secs());
+        let foreign = crate::pow_effort::solve(&other, 200, Some(1_000_000)).unwrap();
+        assert_eq!(hs.pow_effort_of(&foreign), 0);
+        // And the descriptor carries the current parameters.
+        let ip = IntroPoint { cid: crate::circuit::CircuitId(1), node_id: [1; 32],
+                              host: "203.0.113.5".into(), port: 7700 };
+        assert_eq!(hs.descriptor_for_intro(&ip, &[]).unwrap().pow, Some(p1));
+    }
+
+    #[test]
+    fn hs_id_is_a_checksummed_base32_address() {
+        // base32(identity_pub ‖ checksum ‖ version): 56 characters.
         let c  = cert();
         let hs = HiddenService::new(&c, "site");
-        assert_eq!(hs.hs_id.len(), 64);
-        assert!(hs.hs_id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(hs.hs_id.len(), 56);
+        assert!(crate::hs_identity::parse_hs_id(&hs.hs_id).is_some());
     }
 
     #[test]

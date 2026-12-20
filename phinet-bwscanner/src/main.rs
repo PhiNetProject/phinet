@@ -351,6 +351,16 @@ async fn ctl_request(addr: &str, req: serde_json::Value) -> Result<serde_json::V
     Ok(resp)
 }
 
+/// The signed relay descriptors the local daemon holds.
+async fn daemon_descriptors(daemon_control: &str)
+    -> Result<Vec<phinet_core::relay_desc::RelayDescriptor>>
+{
+    let me = ctl_request(daemon_control, serde_json::json!({ "cmd": "whoami" })).await?;
+    Ok(me["descriptors"].as_array().cloned().unwrap_or_default().into_iter()
+        .filter_map(|d| serde_json::from_value(d["signed"].clone()).ok())
+        .collect())
+}
+
 /// Build a genesis consensus from the local daemon's own identity plus
 /// its connected peers.
 async fn run_gen_genesis(daemon_control: String, advertise_host: String,
@@ -415,6 +425,15 @@ async fn run_gen_genesis(daemon_control: String, advertise_host: String,
     }
     entries.sort_by(|a, b| a.node_id_hex.cmp(&b.node_id_hex));
     entries.dedup_by(|a, b| a.node_id_hex == b.node_id_hex);
+    // Where a relay has signed a descriptor, list what it signed rather than
+    // what this daemon's peer table recorded.
+    let signed: Vec<phinet_core::relay_desc::RelayDescriptor> = me["descriptors"]
+        .as_array().cloned().unwrap_or_default().into_iter()
+        .filter_map(|d| serde_json::from_value(d["signed"].clone()).ok())
+        .collect();
+    let mut entries = phinet_bwscanner::candidates(&entries, &signed, phinet_core::com::now_secs());
+    for e in &mut entries { if e.bandwidth_kbs == 0 { e.bandwidth_kbs = 1000; } }
+    for e in &mut entries { if e.exit_policy_summary.is_empty() { e.exit_policy_summary = "default".into(); } }
 
     let doc = ConsensusDocument {
         network_id,
@@ -683,8 +702,22 @@ async fn run_scan(args: RunScanArgs) -> Result<()> {
         Box::new(DaemonMeasurementTransport::new(addr))
     };
 
+    // Relays announce themselves with signed descriptors, which reach this
+    // authority's daemon by gossip. Vote on those as well as on the relays
+    // already listed. A simulated scan has no daemon to ask.
+    let descriptors = if args.simulate { Vec::new() } else {
+        daemon_descriptors(&args.daemon_control).await.unwrap_or_else(|e| {
+            tracing::warn!("no relay descriptors from the daemon ({e}); voting on the consensus only");
+            Vec::new()
+        })
+    };
+    let now = phinet_core::com::now_secs();
+    let relays = phinet_bwscanner::candidates(&consensus.peers, &descriptors, now);
+    let new = relays.len().saturating_sub(consensus.peers.len());
+    if new > 0 { tracing::info!("{new} relay(s) not yet in the consensus announced themselves"); }
+
     let scanner = Scanner::new(transport, config);
-    let vote = scanner.run(&consensus.peers, &auth).await;
+    let vote = scanner.run(&relays, &auth).await;
 
     // Verify before writing — defensive check that our own
     // signing produced a valid vote. If this fails, the
