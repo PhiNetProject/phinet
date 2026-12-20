@@ -1333,10 +1333,11 @@ impl PhiNode {
         let rp_spec = crate::circuit::LinkSpec {
             host: rp.host.clone(), port: rp.port, node_id: *rp_node_id, static_pub: rp_key,
         };
+        let guard = self.entry_guard(&consensus, &[rp_hex.clone()]).await?;
         let excluded = [hex::encode(self.node_id()), rp_hex];
         let path = {
             let mut rng = OsRng;
-            crate::path_select::select_path(&mut rng, &consensus, &excluded, None)
+            crate::path_select::select_path(&mut rng, &consensus, &excluded, Some(&guard))
                 .map_err(|crate::path_select::PathError::InsufficientRelays(s)|
                     Error::Handshake(format!("rendezvous path: {s}")))?
         };

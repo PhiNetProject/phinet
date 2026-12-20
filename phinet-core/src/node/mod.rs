@@ -1828,6 +1828,35 @@ mod handshake_tests {
         assert!(c.signatures.is_empty());
     }
 
+    /// Every circuit enters through the same primary guard. Drawing a fresh
+    /// entry per circuit means every relay eventually learns the client's
+    /// address, which is the thing guards exist to bound.
+    #[tokio::test]
+    async fn circuits_enter_through_the_primary_guard() {
+        let client = node(7650);
+        let relays: Vec<Arc<PhiNode>> = (0..5).map(|i| node(7651 + i)).collect();
+        let mut all = vec![Arc::clone(&client)];
+        all.extend(relays.iter().cloned());
+        full_mesh(&all).await;
+        let consensus = consensus_of(&relays);
+
+        let mut entries = std::collections::HashSet::new();
+        for _ in 0..6 {
+            let c = client.build_pool_circuit(&consensus, None).await.expect("build");
+            entries.insert(hex::encode(c.path[0].node_id));
+        }
+        assert_eq!(entries.len(), 1, "all circuits must share one entry guard: {entries:?}");
+        let live: Vec<String> = consensus.peers.iter().map(|p| p.node_id_hex.clone()).collect();
+        let primary = client.guard_sample.read().unwrap().primary(&live);
+        assert_eq!(Some(entries.iter().next().unwrap()), primary.first(),
+            "the entry must be the first primary guard");
+
+        // With every primary ruled out, fail rather than draw a new relay.
+        let err = client.entry_guard(&consensus, &primary).await
+            .expect_err("no usable primary: must refuse, not fall back");
+        assert!(err.to_string().contains("no usable primary guard"), "{err}");
+    }
+
     /// A response larger than a single relay cell (RELAY_DATA_MAX = 496
     /// bytes) must be chunked by the HS and reassembled by the client.
     /// We serve a body well over that limit and check every byte comes

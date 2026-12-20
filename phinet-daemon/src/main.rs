@@ -1111,10 +1111,15 @@ async fn dispatch(req: &Req, node: &Arc<PhiNode>) -> Resp {
 
             // Exclude our own node_id so we don't pick ourselves.
             let self_id = hex::encode(node.node_id());
+            // Every circuit enters through a primary guard.
+            let guard = match node.entry_guard(&consensus, &[]).await {
+                Ok(g) => g,
+                Err(e) => return Resp::err(&format!("auto_circuit: {e}")),
+            };
             // OsRng is Send (unlike thread_rng which has thread-local
             // state) so the future containing it can cross threads.
             let mut rng = rand::rngs::OsRng;
-            let path = match select_path(&mut rng, &consensus, &[self_id], None) {
+            let path = match select_path(&mut rng, &consensus, &[self_id], Some(&guard)) {
                 Ok(p) => p,
                 Err(PathError::InsufficientRelays(s)) => {
                     return Resp::err(&format!("path selection: {s}"));

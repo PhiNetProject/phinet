@@ -325,14 +325,24 @@ impl PhiNode {
         // hop 2 timed out"). `ok` enforces that, and is also why we redraw
         // rather than exclude: on a three-relay network the HS is in every
         // possible path, and only the draws that place it last are usable.
+        // Both circuits enter through our guard, as every circuit does; the
+        // disjointness wanted here is past the guard. The guard can't be the
+        // intro relay, since the path's last hop is replaced by it.
+        let guard = match self.entry_guard(consensus, &[hs_hex.clone()]).await {
+            Ok(g) => g,
+            Err(e) => {
+                teardown(Arc::clone(&self), rp_cid).await;
+                return Err(Error::Handshake(format!("hs_fetch: intro circuit: {e}")));
+            }
+        };
         let mut excluded = vec![self_id.clone()];
-        excluded.extend(rp_hops.iter().map(|h| hex::encode(h.node_id)));
+        excluded.extend(rp_hops.iter().skip(1).map(|h| hex::encode(h.node_id)));
         let ok = |p: &SelectedPath| {
             let n = p.hops.len();
             n > 0 && p.hops[..n - 1].iter().all(|h| h.node_id_hex != hs_hex)
         };
         let disjoint = (0..24)
-            .filter_map(|_| select_path(&mut rng, consensus, &excluded, None).ok())
+            .filter_map(|_| select_path(&mut rng, consensus, &excluded, Some(&guard)).ok())
             .find(|p| ok(p));
         let intro_path = match disjoint {
             Some(p) => p,
@@ -343,7 +353,7 @@ impl PhiNode {
                        relay, which weakens correlation resistance",
                       consensus.peers.len());
                 let overlapping = (0..24)
-                    .filter_map(|_| select_path(&mut rng, consensus, &[self_id.clone()], None).ok())
+                    .filter_map(|_| select_path(&mut rng, consensus, &[self_id.clone()], Some(&guard)).ok())
                     .find(|p| ok(p));
                 match overlapping {
                     Some(p) => p,
@@ -713,9 +723,10 @@ impl PhiNode {
         for attempt in 1..=ATTEMPTS {
             // Excluding this node from every position keeps the service off
             // its own intro path, so the intro relay is never the service.
+            let guard = self.entry_guard(consensus, &[]).await?;
             let path = {
                 let mut rng = OsRng;
-                match select_path(&mut rng, consensus, &[self_hex.clone()], None) {
+                match select_path(&mut rng, consensus, &[self_hex.clone()], Some(&guard)) {
                     Ok(p) => p,
                     Err(crate::path_select::PathError::InsufficientRelays(s)) =>
                         return Err(Error::Handshake(format!(

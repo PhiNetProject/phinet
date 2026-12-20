@@ -96,6 +96,51 @@ impl PhiNode {
         }
     }
 
+    /// The entry guard for a new circuit: the first primary guard from the
+    /// persistent sample that is listed in `consensus`, isn't in `avoid`,
+    /// and isn't waiting out a retry delay after failing.
+    ///
+    /// Fails rather than falling back to a random relay when no primary is
+    /// usable. A fallback is exactly what an attacker who can make guards
+    /// look unreachable wants: every fresh draw is another relay that
+    /// learns the client's address (guard-spec section 4.9). The sample is
+    /// topped up from the consensus here if it is too thin, so a node that
+    /// hasn't run guard maintenance yet still has guards.
+    pub async fn entry_guard(
+        &self,
+        consensus: &crate::directory::ConsensusDocument,
+        avoid: &[String],
+    ) -> Result<crate::directory::PeerEntry> {
+        use crate::path_select::{eligible_for_position, Position};
+        let me = hex::encode(self.node_id());
+        let eligible: Vec<&crate::directory::PeerEntry> =
+            eligible_for_position(consensus, Position::Guard).into_iter()
+                .filter(|p| p.node_id_hex != me)
+                .collect();
+        let live: Vec<String> = eligible.iter().map(|p| p.node_id_hex.clone()).collect();
+        let now = crate::com::now_secs();
+        let added = {
+            let mut smp = self.guard_sample.write().unwrap();
+            let mut rng = rand::thread_rng();
+            smp.maybe_extend(&mut rng, &live, &live, now)
+        };
+        if added > 0 { self.save_guard_sample(); }
+
+        let primary = self.guard_sample.read().unwrap().primary(&live);
+        let waiting: std::collections::HashSet<String> = self.guard_mgr.list().into_iter()
+            .filter(|g| g.unreachable_since.is_some() && !g.should_try(now))
+            .map(|g| g.node_id)
+            .collect();
+        primary.iter()
+            .filter(|id| !avoid.contains(id) && !waiting.contains(*id))
+            .find_map(|id| eligible.iter().find(|p| &p.node_id_hex == id))
+            .map(|p| (*p).clone())
+            .ok_or_else(|| Error::Handshake(format!(
+                "no usable primary guard ({} primary, {} waiting to retry, {} avoided); \
+                 not falling back to an unsampled relay",
+                primary.len(), waiting.len(), avoid.len())))
+    }
+
     /// The consensus to build circuits from.
     ///
     /// Normally only the verified, threshold-signed consensus. A node started
@@ -173,6 +218,7 @@ impl PhiNode {
     ) -> Result<crate::circuit_pool::PooledCircuit> {
         use crate::path_select::{select_path, PathError};
         let self_id = hex::encode(self.node_id());
+        let guard = self.entry_guard(consensus, &[]).await?;
         let path = {
             let mut rng = rand::thread_rng();
             // Redraw rather than exclude: a rendezvous point on the service's
@@ -182,7 +228,7 @@ impl PhiNode {
             // leave nothing to pick from.
             let mut chosen = None;
             for _ in 0..24 {
-                let p = select_path(&mut rng, consensus, &[self_id.clone()], None)
+                let p = select_path(&mut rng, consensus, &[self_id.clone()], Some(&guard))
                     .map_err(|PathError::InsufficientRelays(s)| Error::Handshake(
                         format!("circuit pool: {s}")))?;
                 let ok = match avoid_terminal_hex {
@@ -608,6 +654,9 @@ impl PhiNode {
                 let port = ls.port;
                 debug!("build_circuit: dialling guard {}:{}", host, port);
                 if let Err(e) = Arc::clone(&self).connect(&host, port).await {
+                    // Record it, so entry_guard moves to the next primary
+                    // instead of retrying a dead one on every circuit.
+                    self.guard_mgr.mark_failure(&ls.node_id);
                     return Err(Error::Handshake(format!(
                         "build_circuit: dial guard {}:{} failed: {}", host, port, e
                     )));
