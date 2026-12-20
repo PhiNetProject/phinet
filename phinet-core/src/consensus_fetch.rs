@@ -517,16 +517,23 @@ pub async fn install_consensus(
 
     // Compare hash with existing — only swap if different. Saves
     // a write lock on every refresh tick.
+    //
+    // Never move backwards. A consensus stays valid for a day, so a mirror
+    // or anyone on the path to it could otherwise keep serving an older,
+    // still-signed document: one listing relays the authorities have since
+    // dropped, or an older shared-random value.
     let new_hash = crate::directory::consensus_hash(&consensus);
-    {
-        let cur = node.cached_consensus.read().await;
-        if let Some(c) = cur.as_ref() {
-            if crate::directory::consensus_hash(c) == new_hash {
-                return Ok(false);
-            }
+    let mut guard = node.cached_consensus.write().await;
+    if let Some(c) = guard.as_ref() {
+        if crate::directory::consensus_hash(c) == new_hash {
+            return Ok(false);
+        }
+        if consensus.valid_after < c.valid_after {
+            return Err(format!(
+                "older than the cached consensus (valid_after {} < {})",
+                consensus.valid_after, c.valid_after));
         }
     }
-    let mut guard = node.cached_consensus.write().await;
     *guard = Some(consensus);
     Ok(true)
 }
@@ -598,6 +605,31 @@ mod tests {
         let r = install_consensus(&node, consensus).await;
         assert!(r.is_err());
         assert!(format!("{:?}", r).contains("no trusted authorities"));
+    }
+
+    /// A validly signed but older consensus must not replace a newer one.
+    #[tokio::test]
+    async fn install_consensus_never_moves_backwards() {
+        let node = build_node();
+        let auth = DirectoryAuthority::generate("net");
+        let auth_pub: [u8; 32] = hex::decode(auth.pub_hex()).unwrap().try_into().unwrap();
+        *node.trusted_authorities.write().await = vec![auth_pub];
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let doc = |valid_after: u64, peer: &str| {
+            let mut c = ConsensusDocument {
+                network_id: "net".into(), shared_random: String::new(),
+                srv_commitments: Vec::new(), valid_after, valid_until: now + 3600,
+                peers: vec![fake_peer(peer)], signatures: Vec::new(),
+            };
+            auth.sign_consensus(&mut c);
+            c
+        };
+        assert_eq!(install_consensus(&node, doc(now - 60, "bb")).await, Ok(true));
+        let r = install_consensus(&node, doc(now - 3000, "aa")).await;
+        assert!(r.is_err(), "an older consensus was installed: {r:?}");
+        let cur = node.cached_consensus.read().await.clone().unwrap();
+        assert_eq!(cur.valid_after, now - 60, "the newer consensus must stay");
     }
 
     #[tokio::test]
