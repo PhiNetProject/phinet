@@ -369,7 +369,7 @@ pub struct PhiNode {
     pool:   std::sync::Mutex<crate::circuit_pool::CircuitPool>,
     /// Operator family label, reported to the bandwidth scanner and thence
     /// into the consensus. Empty means unaffiliated. See `path_select`.
-    family: std::sync::RwLock<String>,
+    family_key: std::sync::RwLock<Option<ed25519_dalek::SigningKey>>,
     /// Observed circuit build times, which set the build timeout. See
     /// `circuit_timing`.
     build_times: std::sync::Mutex<crate::circuit_timing::BuildTimes>,
@@ -659,7 +659,7 @@ impl PhiNode {
             store,
             peers:         ARwLock::new(HashMap::new()),
             pool:          std::sync::Mutex::new(crate::circuit_pool::CircuitPool::new()),
-            family:        std::sync::RwLock::new(String::new()),
+            family_key:    std::sync::RwLock::new(None),
             build_times:   std::sync::Mutex::new(crate::circuit_timing::BuildTimes::new()),
             path_bias:     std::sync::Mutex::new(crate::path_bias::PathBias::new()),
             dos:           std::sync::Mutex::new(crate::dos::DosGuard::new()),
@@ -2026,7 +2026,7 @@ mod handshake_tests {
         let now = crate::com::now_secs();
         let desc = |published: u64| crate::relay_desc::build(
             &k, hex::encode(x_id), "10.9.0.1".into(), 7700, hex::encode([5u8; 32]),
-            String::new(), "default".into(), published);
+            None, "default".into(), published);
         let stored = |a: &Arc<PhiNode>| a.known_descriptors().into_iter()
             .find(|d| d.node_id_hex == hex::encode(x_id)).map(|d| d.published);
 

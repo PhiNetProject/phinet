@@ -43,13 +43,21 @@
 //!
 //! ## Self-declared, therefore not trusted
 //!
-//! Nothing here is a claim about honesty. A relay can declare any family it
-//! likes, including none, and lie about its exit policy. A descriptor proves
-//! *who said it*, not that it's true. Bandwidth stays measured rather than
-//! declared for exactly this reason — it's the one field with an incentive to
-//! inflate. Family works despite being unverifiable because lying about it
-//! gains an attacker nothing they couldn't get by staying silent, which is
-//! the same reason Tor's `MyFamily` is self-declared.
+//! Nothing here is a claim about honesty. A relay can lie about its exit
+//! policy, and bandwidth stays measured rather than declared because it's
+//! the one field with an incentive to inflate. A descriptor proves *who
+//! said it*, not that it's true.
+//!
+//! ## Family keys (prop 321)
+//!
+//! Family used to be a free-form label, and that one was worth lying about:
+//! a relay that tagged itself with an honest operator's label was never put
+//! in a circuit with that operator's relays, which shifts its circuits
+//! towards other relays, including its owner's. Tor requires family
+//! membership to be mutual for this reason, and prop 321 makes it a key: an
+//! operator keeps one Ed25519 family key, and each of their relays carries a
+//! certificate from it over the relay's identity key. The family id is a
+//! hash of the family key, so joining a family takes the family's secret.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -80,9 +88,16 @@ pub struct RelayDescriptor {
     pub port: u16,
     /// x25519 static public key, hex — the `B` clients use for ntor.
     pub static_pub_hex: String,
-    /// Operator family label. Empty means unaffiliated.
+    /// Family id: `family_id(family key)`, hex. Empty means unaffiliated.
     #[serde(default)]
     pub family: String,
+    /// The family's Ed25519 public key, hex. Empty when `family` is.
+    #[serde(default)]
+    pub family_pub_hex: String,
+    /// The family key's signature over this relay's identity key, hex:
+    /// proof the operator holding the family key put this relay in it.
+    #[serde(default)]
+    pub family_cert_hex: String,
     /// Exit policy summary the relay claims to enforce.
     #[serde(default)]
     pub exit_policy_summary: String,
@@ -106,19 +121,40 @@ pub fn canonical_bytes(d: &RelayDescriptor) -> Vec<u8> {
         out.extend_from_slice(s.as_bytes());
     }
     let mut out = Vec::new();
-    out.extend_from_slice(b"phinet-relay-desc-v1");
+    out.extend_from_slice(b"phinet-relay-desc-v2");
     lp(&mut out, &d.node_id_hex);
     lp(&mut out, &d.signing_pub_hex);
     lp(&mut out, &d.host);
     out.extend_from_slice(&d.port.to_be_bytes());
     lp(&mut out, &d.static_pub_hex);
     lp(&mut out, &d.family);
+    lp(&mut out, &d.family_pub_hex);
+    lp(&mut out, &d.family_cert_hex);
     lp(&mut out, &d.exit_policy_summary);
     out.extend_from_slice(&d.published.to_be_bytes());
     out
 }
 
-/// Build and sign a descriptor.
+const FAMILY_ID_TAG: &[u8] = b"phinet-family-id-v1";
+const FAMILY_CERT_TAG: &[u8] = b"phinet-family-cert-v1";
+
+/// A family's id: hash of its key. What path selection compares.
+pub fn family_id(family_pub: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(FAMILY_ID_TAG);
+    h.update(family_pub);
+    hex::encode(h.finalize())
+}
+
+fn family_cert_msg(relay_identity_pub: &[u8; 32]) -> Vec<u8> {
+    let mut m = FAMILY_CERT_TAG.to_vec();
+    m.extend_from_slice(relay_identity_pub);
+    m
+}
+
+/// Build and sign a descriptor. `family` is the operator's family key, if
+/// this relay belongs to one.
 #[allow(clippy::too_many_arguments)]
 pub fn build(
     signing: &SigningKey,
@@ -126,17 +162,28 @@ pub fn build(
     host: String,
     port: u16,
     static_pub_hex: String,
-    family: String,
+    family: Option<&SigningKey>,
     exit_policy_summary: String,
     published: u64,
 ) -> RelayDescriptor {
+    let me = signing.verifying_key().to_bytes();
+    let (family, family_pub_hex, family_cert_hex) = match family {
+        Some(fk) => {
+            let fp = fk.verifying_key().to_bytes();
+            (family_id(&fp), hex::encode(fp),
+             hex::encode(fk.sign(&family_cert_msg(&me)).to_bytes()))
+        }
+        None => (String::new(), String::new(), String::new()),
+    };
     let mut d = RelayDescriptor {
         node_id_hex,
-        signing_pub_hex: hex::encode(signing.verifying_key().to_bytes()),
+        signing_pub_hex: hex::encode(me),
         host,
         port,
         static_pub_hex,
         family,
+        family_pub_hex,
+        family_cert_hex,
         exit_policy_summary,
         published,
         signature_hex: String::new(),
@@ -152,6 +199,9 @@ pub enum DescError {
     /// The node id isn't the hash of the key that signed: someone signed a
     /// claim to be a node they aren't.
     WrongKey,
+    /// The family id, family key and certificate don't fit together: the
+    /// relay claims a family whose key didn't certify it.
+    BadFamily,
     Expired,
     FromTheFuture,
     Malformed(&'static str),
@@ -191,7 +241,24 @@ pub fn verify(
         .ok_or(DescError::Malformed("signature"))?;
     let sig = Signature::from_bytes(&sig_bytes);
 
-    vk.verify(&canonical_bytes(d), &sig).map_err(|_| DescError::BadSignature)
+    vk.verify(&canonical_bytes(d), &sig).map_err(|_| DescError::BadSignature)?;
+
+    // Family: empty all round, or a certificate from the family key over
+    // this relay's identity, with the id derived from that key.
+    if d.family.is_empty() {
+        if !d.family_pub_hex.is_empty() || !d.family_cert_hex.is_empty() {
+            return Err(DescError::BadFamily);
+        }
+        return Ok(());
+    }
+    let fp: [u8; 32] = hex::decode(&d.family_pub_hex).ok()
+        .and_then(|v| v.try_into().ok()).ok_or(DescError::BadFamily)?;
+    if family_id(&fp) != d.family { return Err(DescError::BadFamily); }
+    let fvk = VerifyingKey::from_bytes(&fp).map_err(|_| DescError::BadFamily)?;
+    let cert: [u8; 64] = hex::decode(&d.family_cert_hex).ok()
+        .and_then(|v| v.try_into().ok()).ok_or(DescError::BadFamily)?;
+    fvk.verify(&family_cert_msg(&pk_bytes), &Signature::from_bytes(&cert))
+        .map_err(|_| DescError::BadFamily)
 }
 
 #[cfg(test)]
@@ -205,16 +272,18 @@ mod tests {
         hex::encode(crate::identity::node_id(&k.verifying_key().to_bytes()))
     }
 
-    fn desc(k: &SigningKey, family: &str, published: u64) -> RelayDescriptor {
+    fn desc(k: &SigningKey, family: Option<&SigningKey>, published: u64) -> RelayDescriptor {
         build(k, id_of(k), "10.0.0.1".into(), 7700, "bb".repeat(32),
-              family.into(), "default".into(), published)
+              family, "default".into(), published)
     }
 
     #[test]
     fn a_relays_own_descriptor_verifies() {
         let k = key();
-        let d = desc(&k, "acme", 1000);
+        let fam = key();
+        let d = desc(&k, Some(&fam), 1000);
         assert_eq!(verify(&d, 1000), Ok(()));
+        assert_eq!(d.family, family_id(&fam.verifying_key().to_bytes()));
     }
 
     #[test]
@@ -224,7 +293,7 @@ mod tests {
         let k = key();
         let other = key();
         let d = build(&k, id_of(&other), "10.0.0.1".into(), 7700, "bb".repeat(32),
-                      "".into(), "default".into(), 1000);
+                      None, "default".into(), 1000);
         assert_eq!(verify(&d, 1000), Err(DescError::WrongKey));
     }
 
@@ -234,8 +303,29 @@ mod tests {
         let attacker = key();
         // Attacker claims the real node's id, signs perfectly with their key.
         let forged = build(&attacker, id_of(&real), "10.0.0.1".into(), 7700,
-                           "bb".repeat(32), "attacker".into(), "default".into(), 1000);
+                           "bb".repeat(32), None, "default".into(), 1000);
         assert_eq!(verify(&forged, 1000), Err(DescError::WrongKey));
+    }
+
+    #[test]
+    fn joining_a_family_takes_the_family_key() {
+        // An attacker copies an honest family's id, public key and another
+        // relay's certificate into its own signed descriptor.
+        let fam = key();
+        let honest = desc(&key(), Some(&fam), 1000);
+        let attacker = key();
+        let mut d = build(&attacker, id_of(&attacker), "10.0.0.9".into(), 7700,
+                          "cc".repeat(32), None, "default".into(), 1000);
+        d.family = honest.family.clone();
+        d.family_pub_hex = honest.family_pub_hex.clone();
+        d.family_cert_hex = honest.family_cert_hex.clone();
+        d.signature_hex = hex::encode(attacker.sign(&canonical_bytes(&d)).to_bytes());
+        assert_eq!(verify(&d, 1000), Err(DescError::BadFamily));
+
+        // Its own key as "family" gives a different id, so no overlap.
+        let own = desc(&attacker, Some(&attacker), 1000);
+        assert_eq!(verify(&own, 1000), Ok(()));
+        assert_ne!(own.family, honest.family);
     }
 
     #[test]
@@ -243,7 +333,7 @@ mod tests {
         // Family is the field with an attack behind it: tag every relay into
         // one family and path selection refuses to build anything.
         let k = key();
-        let mut d = desc(&k, "", 1000);
+        let mut d = desc(&k, None, 1000);
         d.family = "everyone".into();
         assert_eq!(verify(&d, 1000), Err(DescError::BadSignature));
     }
@@ -251,7 +341,7 @@ mod tests {
     #[test]
     fn tampering_with_the_address_breaks_the_signature() {
         let k = key();
-        let mut d = desc(&k, "", 1000);
+        let mut d = desc(&k, None, 1000);
         d.host = "evil.example".into();
         assert_eq!(verify(&d, 1000), Err(DescError::BadSignature));
     }
@@ -261,7 +351,7 @@ mod tests {
         // Swapping `B` would let an attacker terminate ntor handshakes meant
         // for this relay.
         let k = key();
-        let mut d = desc(&k, "", 1000);
+        let mut d = desc(&k, None, 1000);
         d.static_pub_hex = "cc".repeat(32);
         assert_eq!(verify(&d, 1000), Err(DescError::BadSignature));
     }
@@ -271,7 +361,7 @@ mod tests {
         // Otherwise a replayed descriptor could undo a policy change the
         // operator made deliberately.
         let k = key();
-        let d = desc(&k, "", 1000);
+        let d = desc(&k, None, 1000);
         assert_eq!(verify(&d, 1000 + DESC_LIFETIME_SECS + 1),
                    Err(DescError::Expired));
     }
@@ -279,14 +369,14 @@ mod tests {
     #[test]
     fn small_clock_skew_is_tolerated() {
         let k = key();
-        let d = desc(&k, "", 1000);
+        let d = desc(&k, None, 1000);
         assert_eq!(verify(&d, 999), Ok(()), "clocks disagree; that's normal");
     }
 
     #[test]
     fn a_descriptor_from_next_week_is_refused() {
         let k = key();
-        let d = desc(&k, "", 100_000);
+        let d = desc(&k, None, 100_000);
         assert_eq!(verify(&d, 1000), Err(DescError::FromTheFuture));
     }
 
@@ -295,17 +385,18 @@ mod tests {
         // Without length prefixes, ("ab","c") and ("a","bc") hash the same,
         // and a signature over one verifies the other.
         let k = key();
-        let a = build(&k, "n".into(), "h".into(), 1, "s".into(),
-                      "ab".into(), "c".into(), 1);
-        let b = build(&k, "n".into(), "h".into(), 1, "s".into(),
-                      "a".into(), "bc".into(), 1);
+        let a = build(&k, "n".into(), "ab".into(), 1, "c".into(),
+                      None, "x".into(), 1);
+        let b = build(&k, "n".into(), "a".into(), 1, "bc".into(),
+                      None, "x".into(), 1);
         assert_ne!(canonical_bytes(&a), canonical_bytes(&b));
     }
 
     #[test]
     fn round_trips_through_json() {
         let k = key();
-        let d = desc(&k, "acme", 1000);
+        let fam = key();
+        let d = desc(&k, Some(&fam), 1000);
         let s = serde_json::to_string(&d).unwrap();
         let back: RelayDescriptor = serde_json::from_str(&s).unwrap();
         assert_eq!(d, back);

@@ -9,15 +9,18 @@ three. Written against the current daemon flags — verified by reading
 Every relay you add is **yours**, and that creates a specific anonymity
 problem: if path selection can pick two of your nodes for one circuit, the
 "three independent hops" guarantee collapses — you can see both ends. The
-`--family` flag prevents it. All of your relays share one family label, and
-the daemon then refuses to use two family members in the same circuit.
+`--family-key` flag prevents it. All of your relays share one family key file,
+each relay's descriptor carries a certificate from that key, and the daemon
+then refuses to use two family members in the same circuit.
 
-**Use the same family string on every node, including the existing three.**
+**Use the same family key file on every node, including the existing three.**
 Adding a relay without it is worse than not adding it, because it inflates the
 apparent relay count while quietly enabling self-correlation.
 
-Pick any stable label and keep it identical everywhere, e.g.
-`--family phinet-op-<something>`.
+The first relay started with `--family-key /var/lib/phinet/.phinet/family.key`
+creates the file (mode 0600). Copy that file to the same path on every other
+relay. Treat it like an identity key: anyone holding it can put a relay in
+your family.
 
 ## 1. System prep (as root)
 
@@ -68,7 +71,7 @@ ExecStart=/usr/local/bin/phinet-daemon \
   --trusted-authority 901e2740560270bb128b5c4d0cb8666a2cc525f87a9b75fb31bc8d94f2332ce8 \
   --trusted-authority af1aebff73f4bc25cb593481c78ca0b80f4c016237a1c896eff3656995f2cf3c \
   --trusted-authority 7c30f0d91e8cb9263d13425e662f646fe50beaebceb84e1f3cc0fa525a6dc512 \
-  --family phinet-op-CHANGEME \
+  --family-key /var/lib/phinet/.phinet/family.key \
   --dos-protection on
 Restart=on-failure
 RestartSec=5s
@@ -79,8 +82,8 @@ WantedBy=multi-user.target
 
 Notes on the flags:
 
-- **`--family`** — set the same value on all nodes. This is the important one;
-  see above.
+- **`--family-key`** — the same key file on all nodes. This is the important
+  one; see above. (`--family <label>` is gone: anyone could copy a label.)
 - **`--consensus-url`** (repeatable) — where to fetch the signed consensus.
   Any host can serve it because only the authorities can sign it, so a mirror
   needs no trust. Listing two means one being down costs a round trip, not the
@@ -116,7 +119,7 @@ COOKIE=$(sudo -u phinet cat /var/lib/phinet/.phinet/control.cookie)
 printf '{"cmd":"whoami","cookie":"%s"}\n' "$COOKIE" | nc 127.0.0.1 7799 | jq '{node: .node_id_hex[0:16], peers, family: .family}'
 ```
 
-`family` should show your label. `peers` should be non-zero within a minute.
+`family` should show the same family id on every relay. `peers` should be non-zero within a minute.
 
 ## 5. Getting the guard flag
 
@@ -139,7 +142,7 @@ that both rate-limits and lowers what the node advertises, so it doesn't
 attract more traffic than the cap allows.
 
 **Family only helps if it's everywhere.** The existing three nodes need the
-same `--family` added to their units and a restart, or the new relay can still
+same `--family-key` file added to their units and a restart, or the new relay can still
 be paired with an un-familied old one in a circuit. Do this as part of the
 next redeploy.
 

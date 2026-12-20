@@ -642,6 +642,26 @@ async fn handle_consensus_http(stream: TcpStream, node: Arc<PhiNode>) -> Result<
 // directory at mode 0600, so the barrier is filesystem permissions rather
 // than a hope that nothing else is listening.
 
+/// Load the operator's family key (hex Ed25519 secret), creating it with
+/// owner-only permissions if the file doesn't exist yet.
+fn load_or_create_family_key(path: &std::path::Path) -> Result<ed25519_dalek::SigningKey> {
+    if let Ok(s) = std::fs::read_to_string(path) {
+        let b: [u8; 32] = hex::decode(s.trim()).ok().and_then(|v| v.try_into().ok())
+            .context("not a 64-hex-character key")?;
+        return Ok(ed25519_dalek::SigningKey::from_bytes(&b));
+    }
+    let k = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    if let Some(d) = path.parent() { std::fs::create_dir_all(d)?; }
+    std::fs::write(path, hex::encode(k.to_bytes()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    info!("Created family key {} — copy it to your other relays", path.display());
+    Ok(k)
+}
+
 /// Relay DoS limits are on unless the operator turns them off.
 const DOS_PROTECTION_DEFAULT: bool = true;
 
@@ -1676,7 +1696,7 @@ async fn main() -> Result<()> {
     let mut client_only   = false;
     let mut testnet       = false;
     let mut trusted_auths = Vec::<[u8; 32]>::new();
-    let mut family: String = String::new();
+    let mut family_key_path: Option<std::path::PathBuf> = None;
     // On by default, as Tor's relay DoS defences are (dos-spec). Loopback
     // and consensus relays are exempt, so a local testnet isn't throttled.
     let mut dos_protection = DOS_PROTECTION_DEFAULT;
@@ -1794,17 +1814,24 @@ async fn main() -> Result<()> {
                 }
             }
 
-            // Operator family label. Set the same value on every relay you
-            // run: clients then refuse to put two of them in one circuit,
-            // because two relays under one operator are one relay for
-            // correlation purposes. Leave unset if this is your only relay.
-            "--family" => {
+            // Operator family key file (prop 321). Use the same file on
+            // every relay you run: clients then refuse to put two of them in
+            // one circuit, because two relays under one operator are one
+            // relay for correlation purposes. Created on first use; copy it
+            // to your other relays. Leave unset if this is your only relay.
+            "--family-key" => {
                 if let Some(s) = args.get(i+1) {
-                    family = s.clone();
+                    family_key_path = Some(std::path::PathBuf::from(s));
                 } else {
-                    eprintln!("Usage: --family <label shared by all your relays>");
+                    eprintln!("Usage: --family-key <file shared by all your relays>");
                 }
                 i += 1;
+            }
+            "--family" => {
+                eprintln!("--family took a free-form label, which any relay could copy. \
+                           Families are keys now: use --family-key <file> with the same \
+                           file on all your relays.");
+                std::process::exit(2);
             }
 
             // against --trusted-authority, and uses it for path
@@ -1893,9 +1920,12 @@ async fn main() -> Result<()> {
     let _ = COOKIE.set(load_or_create_cookie()?);
     let store = Arc::new(SiteStore::new());
     let mut node  = PhiNode::new_with_identity(&host, port, cert, store, keypair, identity);
-    if !family.is_empty() {
-        info!("Operator family: {} — clients won't put two of your relays in one circuit", family);
-        node.set_family(family.clone());
+    if let Some(path) = &family_key_path {
+        let key = load_or_create_family_key(path)
+            .with_context(|| format!("family key {}", path.display()))?;
+        node.set_family_key(key);
+        info!("Operator family {}… — clients won't put two of your relays in one circuit",
+              &node.family()[..16]);
     }
     // Remember which guards we're willing to use, across restarts. A sample
     // that resets each launch is no bound at all.
@@ -2223,6 +2253,18 @@ fn print_banner(node: &Arc<PhiNode>, ctl_port: u16) {
 #[cfg(test)]
 mod flag_tests {
     use super::*;
+
+    #[test]
+    fn family_key_file_is_created_once_and_reused() {
+        let p = std::env::temp_dir()
+            .join(format!("phinet-family-test-{}", std::process::id())).join("family.key");
+        let _ = std::fs::remove_file(&p);
+        let a = load_or_create_family_key(&p).unwrap();
+        let b = load_or_create_family_key(&p).unwrap();
+        assert_eq!(a.to_bytes(), b.to_bytes(), "same file, same family");
+        std::fs::write(&p, "nope").unwrap();
+        assert!(load_or_create_family_key(&p).is_err());
+    }
 
     #[test]
     fn dos_protection_is_on_unless_turned_off() {

@@ -502,7 +502,7 @@ impl PhiNode {
             self.host.clone(),
             self.port,
             hex::encode(self.keypair.public_bytes()),
-            self.family(),
+            self.family_key.read().unwrap().as_ref(),
             "default".to_string(),
             crate::com::now_secs(),
         ))
@@ -585,18 +585,21 @@ impl PhiNode {
         self.build_times.lock().unwrap().timeout()
     }
 
-    /// Declare which operator family this relay belongs to.
+    /// Put this relay in an operator family by giving it the family key.
     ///
-    /// Set it to the same string on every relay you run. Clients then refuse
-    /// to build a circuit through two of them, because two relays with one
-    /// operator provide one relay's worth of anonymity while looking like
-    /// two.
-    pub fn set_family(&self, f: String) {
-        *self.family.write().unwrap() = f;
+    /// Use the same key on every relay you run. Each relay's descriptor then
+    /// carries a certificate from that key, and clients refuse to build a
+    /// circuit through two of them, because two relays with one operator
+    /// provide one relay's worth of anonymity while looking like two.
+    pub fn set_family_key(&self, k: ed25519_dalek::SigningKey) {
+        *self.family_key.write().unwrap() = Some(k);
     }
 
+    /// This relay's family id (empty when it has no family key).
     pub fn family(&self) -> String {
-        self.family.read().unwrap().clone()
+        self.family_key.read().unwrap().as_ref()
+            .map(|k| crate::relay_desc::family_id(&k.verifying_key().to_bytes()))
+            .unwrap_or_default()
     }
 
     /// Dial a peer, with the future's type erased.
