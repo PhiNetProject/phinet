@@ -78,6 +78,16 @@ pub fn current_period() -> u64 { phinet_core::hs_identity::current_epoch() }
 /// Where this authority keeps the value it has committed to but not yet
 /// revealed.
 fn srv_state_path() -> std::path::PathBuf {
+    // Tests run scans too, and the real path is a live authority's commitment
+    // state: `cargo test` on an authority host would overwrite it and cost
+    // that authority its next reveal. Tests get a file of their own.
+    #[cfg(test)]
+    {
+        return std::env::temp_dir()
+            .join(format!("phinet-bwscanner-test-{}", std::process::id()))
+            .join("srv_pending.json");
+    }
+    #[allow(unreachable_code)]
     phinet_core::store::identity_path()
         .parent().map(|d| d.join("srv_pending.json"))
         .unwrap_or_else(|| std::path::PathBuf::from("srv_pending.json"))
@@ -160,6 +170,7 @@ fn srv_contribution_at(path: &std::path::Path, authority_pub_hex: &str, period: 
     let commitment = srv::commit(authority_pub_hex, &next_bytes, period + 1);
 
     if let Ok(j) = serde_json::to_string_pretty(&st) {
+        if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
         let _ = std::fs::write(&path, j);
         #[cfg(unix)]
         {
@@ -368,6 +379,22 @@ mod tests {
             exit_policy_summary: String::new(),
             family: String::new(),
         }
+    }
+
+    /// Scans in tests must not write the real authority state file.
+    #[tokio::test]
+    async fn tests_never_touch_the_real_srv_state() {
+        let real_dir = phinet_core::store::identity_path().parent().unwrap().to_path_buf();
+        assert!(!srv_state_path().starts_with(&real_dir),
+            "test scans would write {}", srv_state_path().display());
+        let transport = MockTransport {
+            observations: HashMap::new(), unreachable: HashSet::new(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let scanner = Scanner::new(Box::new(transport), ScanConfig::default());
+        let auth = DirectoryAuthority::generate("phinet-test");
+        let _ = scanner.run(&[], &auth).await;
+        assert!(srv_state_path().exists(), "the scan should have used the test path");
     }
 
     #[tokio::test]
