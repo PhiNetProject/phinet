@@ -886,11 +886,6 @@ fn rand_bytes(n: usize) -> Vec<u8> {
     v
 }
 
-fn rand_u32() -> u32 {
-    let mut b = [0u8; 4];
-    OsRng.fill_bytes(&mut b);
-    u32::from_le_bytes(b)
-}
 
 use crate::timing::ct_eq_32;
 

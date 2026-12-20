@@ -163,7 +163,7 @@ impl PhiNode {
 
                 let mut mgr = self.circuits.write().await;
                 // Check: is this circuit one we originated directly?
-                if mgr.origins.contains_key(&cell.circ_id) {
+                if mgr.origin_on(cell.circ_id, &from_peer) {
                     if let Err(e) = mgr.handle_created(cell.circ_id, &reply) {
                         debug!("handle_created (origin): {}", e);
                     }
@@ -184,7 +184,7 @@ impl PhiNode {
                 // from next hop. Disambiguate by which table the
                 // circuit is in.
                 let mgr_read = self.circuits.read().await;
-                let is_origin   = mgr_read.origins.contains_key(&cell.circ_id);
+                let is_origin   = mgr_read.origin_on(cell.circ_id, &from_peer);
                 let is_relay_fw = mgr_read.relays.contains_key(&(from_peer, cell.circ_id));
                 let is_relay_bw = mgr_read.relay_by_next
                     .contains_key(&(from_peer, cell.circ_id));
@@ -425,9 +425,7 @@ impl PhiNode {
                                         Ok((ls, _)) => ls,
                                         Err(e) => { debug!("parse extend2: {}", e); return; }
                                     };
-                                    let next_cid = CircuitId(
-                                        rand_u32() | 0x8000_0000
-                                    );
+                                    let next_cid = mgr.free_circ_id_on(&next.node_id);
                                     match mgr.begin_extend(
                                         from_peer, cell.circ_id,
                                         next.node_id, next_cid, &relay.data,

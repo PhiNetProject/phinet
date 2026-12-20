@@ -70,7 +70,7 @@ use crate::{
 };
 use sha2::Digest;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+
 
 /// Opaque peer identifier. In node.rs this is the peer's 32-byte node_id;
 /// here we abstract over it so the manager can be tested independently.
@@ -369,7 +369,6 @@ pub struct CircuitManager {
     /// Used when a CREATED or backward RELAY cell arrives from the far side.
     pub relay_by_next: HashMap<(PeerId, CircuitId), (PeerId, CircuitId)>,
     /// Monotonic allocator for circuit IDs we originate.
-    next_origin_id: AtomicU32,
 
     // ── Rendezvous state ──────────────────────────────────────────────
 
@@ -421,7 +420,6 @@ impl CircuitManager {
             origins:        HashMap::new(),
             relays:         HashMap::new(),
             relay_by_next:  HashMap::new(),
-            next_origin_id: AtomicU32::new(0x80_00_00_00), // high bit set = originator
             intro_circuits:      HashMap::new(),
             intro_registered:    HashMap::new(),
             rendezvous_cookies:  HashMap::new(),
@@ -431,8 +429,32 @@ impl CircuitManager {
         }
     }
 
-    fn fresh_origin_id(&self) -> CircuitId {
-        CircuitId(self.next_origin_id.fetch_add(1, Ordering::Relaxed))
+    /// A circuit id that nothing uses yet on the link to `peer`.
+    ///
+    /// Ids are random with the high bit set, as Tor picks them per link
+    /// (tor-spec §5.1.1). They used to count up from 0x80000000 on every
+    /// node, so two nodes' circuits routinely carried the same id, and a
+    /// relay that was also an origin read the other node's cells as its
+    /// own circuit.
+    pub fn free_circ_id_on(&self, peer: &PeerId) -> CircuitId {
+        use rand::RngCore;
+        loop {
+            let cid = CircuitId(rand::rngs::OsRng.next_u32() | 0x8000_0000);
+            if self.origins.contains_key(&cid)
+                || self.relays.contains_key(&(*peer, cid))
+                || self.relay_by_next.contains_key(&(*peer, cid))
+            {
+                continue;
+            }
+            return cid;
+        }
+    }
+
+    /// True when `cid` is a circuit we originated *through `peer`*.
+    /// A cell on the same id from any other link belongs to someone
+    /// else's circuit and must never reach our origin handler.
+    pub fn origin_on(&self, cid: CircuitId, peer: &PeerId) -> bool {
+        self.origins.get(&cid).map_or(false, |c| &c.peer == peer)
     }
 
     /// Install a padding scheduler on an existing origin circuit.
@@ -526,7 +548,7 @@ impl CircuitManager {
         guard_id:   &[u8; 32],
         guard_b:    &[u8; 32],
     ) -> Result<(CircuitId, [u8; crate::circuit::CELL_SIZE])> {
-        let cid = self.fresh_origin_id();
+        let cid = self.free_circ_id_on(&guard_peer);
         let mut c = OriginCircuit::new(cid, guard_peer);
 
         let (hs, client_msg) = ntor::client_handshake_start(guard_id, guard_b);
@@ -636,6 +658,9 @@ impl CircuitManager {
         my_b_sec:        &x25519_dalek::StaticSecret,
         client_msg:      &[u8; CLIENT_HANDSHAKE_LEN],
     ) -> Result<[u8; crate::circuit::CELL_SIZE]> {
+        if self.relays.contains_key(&(from_peer, cid)) || self.origin_on(cid, &from_peer) {
+            return Err(Error::Handshake("CREATE reuses a circuit id live on this link".into()));
+        }
         let (keys, reply) = ntor::server_handshake(my_id, my_b_pub, my_b_sec, client_msg)?;
         let hop = HopState::from_ntor(&keys);
 
@@ -813,9 +838,13 @@ impl CircuitManager {
         // partner is left registered as an origin/relay; the caller
         // (node dispatch) is responsible for forwarding a DESTROY to it.
         self.unbridge_rendezvous((from_peer, cid));
-        self.origins.remove(&cid);
-        self.e2e_keys.remove(&cid);
-        self.intro_circuits.retain(|_, c| *c != cid);
+        // Our own circuit dies only when its guard link tears it down.
+        // Another peer reusing the id says nothing about ours.
+        if self.origins.get(&cid).map_or(true, |c| c.peer == from_peer) {
+            self.origins.remove(&cid);
+            self.e2e_keys.remove(&cid);
+            self.intro_circuits.retain(|_, c| *c != cid);
+        }
         self.intro_registered.remove(&(from_peer, cid));
     }
 
@@ -1287,6 +1316,45 @@ mod tests {
         assert!(res.is_err(), "tampered AUTH must be rejected");
         // Cookie still consumed (prevents retry attack)
         assert!(!mgr.pending_rendezvous.contains_key(&cookie));
+    }
+
+    #[test]
+    fn another_links_cells_on_our_circuit_id_are_not_ours() {
+        let mut mgr = CircuitManager::new();
+        let guard = [0x11u8; 32];
+        let other = [0x22u8; 32];
+        let (cid, _) = mgr.start_circuit(guard, &[0x33; 32],
+            &PublicKey::from(&StaticSecret::random_from_rng(OsRng)).to_bytes()).unwrap();
+
+        assert!(mgr.origin_on(cid, &guard));
+        assert!(!mgr.origin_on(cid, &other), "a cell from another link must not reach our origin handler");
+
+        // A stranger's DESTROY on the same id leaves our circuit alone.
+        mgr.destroy(other, cid);
+        assert!(mgr.origins.contains_key(&cid), "another link's DESTROY tore down our circuit");
+        mgr.destroy(guard, cid);
+        assert!(!mgr.origins.contains_key(&cid));
+    }
+
+    #[test]
+    fn origin_ids_are_random_not_a_shared_counter() {
+        // Every node used to start at 0x80000000, so two nodes' first
+        // circuits always collided.
+        let a = CircuitManager::new().free_circ_id_on(&[1; 32]);
+        let b = CircuitManager::new().free_circ_id_on(&[1; 32]);
+        assert_ne!(a, b);
+        assert!(a.0 & 0x8000_0000 != 0);
+    }
+
+    #[test]
+    fn create_reusing_a_live_id_on_the_link_is_refused() {
+        let mut mgr = CircuitManager::new();
+        let guard = [0x11u8; 32];
+        let b_sec = StaticSecret::random_from_rng(OsRng);
+        let b_pub = PublicKey::from(&b_sec).to_bytes();
+        let (cid, _) = mgr.start_circuit(guard, &[0x33; 32], &b_pub).unwrap();
+        let (_, msg) = crate::ntor::client_handshake_start(&[0x44; 32], &b_pub);
+        assert!(mgr.handle_create(guard, cid, &[0x44; 32], &b_pub, &b_sec, &msg).is_err());
     }
 
     #[test]
