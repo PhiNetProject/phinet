@@ -466,6 +466,12 @@ pub struct HsDescriptor {
     /// signature though, so an HSDir can't tamper with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_auth: Option<crate::client_auth::ClientAuthBlock>,
+    /// Proof-of-work parameters for introductions (prop 327): the seed
+    /// clients solve against and the effort the service currently asks
+    /// for. `None` or effort 0 means no work is needed. Covered by the
+    /// signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pow: Option<crate::pow_effort::PowParams>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

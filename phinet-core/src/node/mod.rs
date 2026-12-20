@@ -311,6 +311,27 @@ struct HsRendezvousIntent {
     e2e_keys:   crate::rendezvous::E2EKeys,
 }
 
+/// Most introductions a service holds waiting for a rendezvous circuit.
+pub(crate) const HS_PENDING_CAP: usize = 64;
+
+/// Queue a pending rendezvous by the effort its client proved (prop 327):
+/// highest effort first, arrival order among equals. When full, a request
+/// only gets in by outbidding the cheapest one held. Returns whether it
+/// was queued.
+pub(crate) fn enqueue_by_effort<T>(
+    q: &mut std::collections::VecDeque<(u32, T)>, effort: u32, item: T, cap: usize,
+) -> bool {
+    if q.len() >= cap {
+        match q.back() {
+            Some((low, _)) if effort > *low => { q.pop_back(); }
+            _ => return false,
+        }
+    }
+    let at = q.iter().position(|(e, _)| *e < effort).unwrap_or(q.len());
+    q.insert(at, (effort, item));
+    true
+}
+
 /// Result of resolving an HsDescriptor to a usable intro point.
 /// For public services this trivially mirrors the descriptor's
 /// public fields; for client-authorized services the contents
@@ -325,6 +346,8 @@ pub struct ResolvedIntro {
     /// (legacy), in which case `hs_fetch` cannot target the terminal hop
     /// precisely and returns an error.
     pub intro_node_id: [u8; 32],
+    /// The service's PoW parameters from the descriptor, if any.
+    pub pow: Option<crate::pow_effort::PowParams>,
 }
 
 /// The response an `hs_fetch` returns to its caller: the HTTP-ish
@@ -419,7 +442,7 @@ pub struct PhiNode {
     /// task drains these, builds circuits to the named RPs, and sends
     /// RENDEZVOUS1. Queue is bounded to prevent OOM from a flood of
     /// introductions.
-    hs_pending_rendezvous: ARwLock<std::collections::VecDeque<HsRendezvousIntent>>,
+    hs_pending_rendezvous: ARwLock<std::collections::VecDeque<(u32, HsRendezvousIntent)>>,
 
     /// Client-side rendezvous completion waiters. Keyed by the RP
     /// origin-circuit id. When `hs_fetch` (or any caller) drives a
@@ -512,6 +535,8 @@ pub struct PhiNode {
     /// Publishes and lookups that went over our own links because there
     /// was no consensus to build circuits from.
     pub hsdir_direct:     AtomicU64,
+    /// Effort proven by the last INTRODUCE2 this node's services received.
+    pub hs_last_intro_effort: std::sync::atomic::AtomicU32,
 
     /// Exit-side TCP write halves, keyed by (circ_id, stream_id). When
     /// we accept a BEGIN from a client and open a TCP connection, the
@@ -705,6 +730,7 @@ impl PhiNode {
             hsdir_uploads:     std::sync::Mutex::new(HashMap::new()),
             hsdir_waiters:     std::sync::Mutex::new(HashMap::new()),
             hsdir_direct:      AtomicU64::new(0),
+            hs_last_intro_effort: std::sync::atomic::AtomicU32::new(0),
             replay_cache: {
                 let dir = dirs::home_dir()
                     .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -1714,6 +1740,40 @@ mod handshake_tests {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let got = b.board.get(&channel, 10);
         assert!(got.is_empty(), "legacy onion path still delivers: {got:?}");
+    }
+
+    #[test]
+    fn introductions_queue_by_effort_and_a_full_queue_takes_only_higher_bids() {
+        let mut q = std::collections::VecDeque::new();
+        for (e, tag) in [(0, "a"), (50, "b"), (0, "c"), (50, "d"), (10, "e")] {
+            assert!(enqueue_by_effort(&mut q, e, tag, 5));
+        }
+        let order: Vec<&str> = q.iter().map(|(_, t)| *t).collect();
+        assert_eq!(order, ["b", "d", "e", "a", "c"], "effort first, then arrival");
+        assert!(!enqueue_by_effort(&mut q, 0, "f", 5), "full: a free request waits outside");
+        assert!(enqueue_by_effort(&mut q, 20, "g", 5), "full: outbidding the cheapest gets in");
+        assert_eq!(q.len(), 5);
+        assert!(q.iter().all(|(_, t)| *t != "c"), "the newest cheapest request was displaced");
+    }
+
+    /// A client does the work a service's descriptor asks for, and the
+    /// service sees the effort in INTRODUCE2.
+    #[tokio::test]
+    async fn clients_pay_the_effort_the_descriptor_asks_for() {
+        use std::sync::atomic::Ordering;
+        let (client, hs, desc, consensus) = stream_setup(7940).await;
+        let svc = hs.hs_mgr.get(&desc.hs_id).await.unwrap();
+        svc.pow_suggested.store(300, Ordering::Relaxed);
+        let mut d = desc.clone();
+        d.pow = Some(svc.pow_params());
+        let d = crate::hs_identity::sign_descriptor(
+            &svc.identity, d, crate::hs_identity::current_epoch());
+        let mut ok = false;
+        for _ in 0..4 {
+            if Arc::clone(&client).hs_fetch(&d, &[], &consensus, "/").await.is_ok() { ok = true; break; }
+        }
+        assert!(ok, "fetch through the service");
+        assert_eq!(hs.hs_last_intro_effort.load(Ordering::Relaxed), 300);
     }
 
     /// The testnet consensus lists this node with its own link key, as a

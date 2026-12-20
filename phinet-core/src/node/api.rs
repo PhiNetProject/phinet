@@ -1064,6 +1064,7 @@ impl PhiNode {
                     intro_node_id: hex::decode(&descriptor.intro_node_id)
                         .ok().and_then(|v| v.try_into().ok())
                         .unwrap_or([0u8; 32]),
+                    pow: descriptor.pow.clone(),
                 }))
             }
             Some(block) => {
@@ -1090,6 +1091,7 @@ impl PhiNode {
                                 intro_node_id: hex::decode(&intro_secret.intro_node_id)
                                     .ok().and_then(|v| v.try_into().ok())
                                     .unwrap_or([0u8; 32]),
+                                pow: descriptor.pow.clone(),
                             }));
                         }
                         None => continue, // try next secret

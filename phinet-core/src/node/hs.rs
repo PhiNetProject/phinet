@@ -138,11 +138,12 @@ impl PhiNode {
         rp_host:       String,
         rp_port:       u16,
         cookie:        [u8; 20],
+        pow:           Option<crate::pow_effort::PowSolution>,
     ) -> Result<()> {
         use crate::circuit::{RelayCell, RelayCommand, Cell, CellCommand};
         use crate::rendezvous::{Introduce, IntroducePlaintext};
 
-        let plaintext = IntroducePlaintext { rp_node_id, rp_host, rp_port, cookie };
+        let plaintext = IntroducePlaintext { rp_node_id, rp_host, rp_port, cookie, pow };
 
         // CRITICAL: use the same client ephemeral stashed in
         // pending_rendezvous — the one we'll later use to verify
@@ -443,6 +444,18 @@ impl PhiNode {
         // auth_key_pub is the per-intro key the HS published; for a
         // public descriptor it's the same as the resolved intro_pub.
         let auth_key_pub = resolved.intro_pub;
+        // Do the work the service asks for (prop 327). Effort 0, the normal
+        // case, costs nothing. The search is bounded so a slow device gives
+        // up and introduces without it rather than hanging.
+        let pow = match resolved.pow.clone() {
+            Some(p) if p.suggested_effort > 0 => {
+                let effort = p.suggested_effort;
+                tokio::task::spawn_blocking(move || crate::pow_effort::solve(
+                    &p, effort, Some((effort as u64).saturating_mul(64))))
+                    .await.ok().flatten()
+            }
+            _ => None,
+        };
         if let Err(e) = self.send_introduce1(
             intro_cid,
             &hs_static_pub,
@@ -451,6 +464,7 @@ impl PhiNode {
             rp_terminal.host.clone(),
             rp_terminal.port,
             cookie,
+            pow,
         ).await {
             // Drop the waiter we just registered so it can't leak.
             self.rendezvous_waiters.write().await.remove(&rp_cid);
@@ -702,6 +716,19 @@ impl PhiNode {
 
     /// The introduction key pair of the local service whose `intro_pub` is
     /// `auth_key_pub`, if there is one.
+    /// The local service whose introduction key is `auth_key_pub`.
+    /// The effort a client's solution proves against whichever local
+    /// service issued its seed, or 0 when none did.
+    pub(super) async fn hs_pow_effort(&self, sol: &crate::pow_effort::PowSolution) -> u32 {
+        for id in self.hs_mgr.list().await {
+            if let Some(hs) = self.hs_mgr.get(&id).await {
+                let e = hs.pow_effort_of(sol);
+                if e > 0 { return e; }
+            }
+        }
+        0
+    }
+
     pub(super) async fn hs_intro_keys(
         &self,
         auth_key_pub: &[u8; 32],

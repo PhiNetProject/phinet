@@ -164,6 +164,7 @@ mod tests {
             intro_node_id: hex::encode([5u8; 32]),
             identity_pub: String::new(), epoch: 0, sig: String::new(),
             blinded_pub: String::new(), client_auth: None,
+            pow: None,
         };
         sign_descriptor(id, d, epoch)
     }

@@ -1330,13 +1330,37 @@ impl PhiNode {
             e2e_keys,
         };
 
-        // Cap the queue so an adversarial intro relay can't flood us.
+        // Order by the work the client proved against our descriptor's seed
+        // (prop 327): under flood, requests that paid more go first, and a
+        // full queue only admits a request that outbids the cheapest one.
+        // The seed names the service: each one draws its own, so a solution
+        // scores only against the service whose descriptor carried it. That
+        // also covers descriptors that still name this node's static key.
+        let effort = match &plain.pow {
+            Some(sol) => self.hs_pow_effort(sol).await,
+            None => 0,
+        };
+        self.hs_last_intro_effort.store(effort, Ordering::Relaxed);
         let mut q = self.hs_pending_rendezvous.write().await;
-        if q.len() >= 64 {
-            debug!("HS: rendezvous queue full, dropping intent");
-            return;
+        if !super::enqueue_by_effort(&mut q, effort, intent, super::HS_PENDING_CAP) {
+            debug!("HS: rendezvous queue full of higher-effort requests, dropping intent");
         }
-        q.push_back(intent);
+        // Ask for work while the queue is mostly full: one above the
+        // cheapest request held, and nothing once it drains. The queue is
+        // shared by every service on this node, so the ask is too. The next
+        // descriptor each service publishes carries it.
+        let want = if q.len() * 4 >= super::HS_PENDING_CAP * 3 {
+            Some(q.back().map(|(e, _)| e.saturating_add(1))
+                .unwrap_or(0).max(crate::pow_effort::DEFAULT_EFFORT))
+        } else if q.len() * 4 <= super::HS_PENDING_CAP { Some(0) } else { None };
+        drop(q);
+        if let Some(want) = want {
+            for id in self.hs_mgr.list().await {
+                if let Some(s) = self.hs_mgr.get(&id).await {
+                    s.pow_suggested.store(want, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     /// Path for a service-side rendezvous circuit: two hops drawn from the
@@ -1409,7 +1433,7 @@ impl PhiNode {
         loop {
             let intent = {
                 let mut q = self.hs_pending_rendezvous.write().await;
-                q.pop_front()
+                q.pop_front().map(|(_, i)| i)
             };
             let Some(intent) = intent else {
                 time::sleep(Duration::from_secs(1)).await;

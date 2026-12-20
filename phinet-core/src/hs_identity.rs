@@ -510,6 +510,15 @@ pub fn canonical_descriptor_bytes(d: &crate::wire::HsDescriptor) -> Vec<u8> {
             }
         }
     }
+    // PoW parameters: nothing at all when absent, so descriptors without
+    // them sign the same bytes as before the field existed.
+    if let Some(p) = &d.pow {
+        out.extend_from_slice(b"pow:");
+        out.extend_from_slice(&(p.seed_hex.len() as u32).to_be_bytes());
+        out.extend_from_slice(p.seed_hex.as_bytes());
+        out.extend_from_slice(&p.suggested_effort.to_be_bytes());
+        out.extend_from_slice(&p.issued_at.to_be_bytes());
+    }
     out
 }
 
@@ -968,6 +977,7 @@ mod tests {
             intro_node_id: String::new(),
             epoch: 7, sig: "".into(), blinded_pub: "bp".into(),
             client_auth: None,
+            pow: None,
         };
         let b1 = canonical_descriptor_bytes(&base);
 
@@ -996,6 +1006,7 @@ mod tests {
             sig: String::new(),
             blinded_pub: String::new(),
             client_auth: None,
+            pow: None,
         };
         let signed = sign_descriptor(&id, d, 500);
         assert!(!signed.sig.is_empty());
@@ -1018,9 +1029,18 @@ mod tests {
             identity_pub: String::new(), epoch: 0,
             sig: String::new(), blinded_pub: String::new(),
             client_auth: None,
+            pow: None,
         };
         let signed = sign_descriptor(&id, d, current_epoch());
         verify_descriptor(&signed).expect("valid signed descriptor must verify");
+        // The PoW ask is signed: a directory or relay can't raise it.
+        let mut with_pow = signed.clone();
+        with_pow.pow = Some(crate::pow_effort::PowParams::new(0, 1));
+        let with_pow = sign_descriptor(&id, with_pow, signed.epoch);
+        verify_descriptor(&with_pow).expect("descriptor with PoW parameters verifies");
+        let mut raised = with_pow.clone();
+        raised.pow.as_mut().unwrap().suggested_effort = 1_000_000;
+        assert!(verify_descriptor(&raised).is_err(), "changing the PoW ask breaks the signature");
     }
 
     #[test]
@@ -1035,6 +1055,7 @@ mod tests {
             identity_pub: String::new(), epoch: 0,
             sig: String::new(), blinded_pub: String::new(),
             client_auth: None,
+            pow: None,
         };
         let mut signed = sign_descriptor(&id, d, current_epoch());
 
@@ -1058,6 +1079,7 @@ mod tests {
             identity_pub: String::new(), epoch: 0,
             sig: String::new(), blinded_pub: String::new(),
             client_auth: None,
+            pow: None,
         };
         let signed = sign_descriptor(&id, d, current_epoch());
         assert!(verify_descriptor(&signed).is_err(),
@@ -1076,6 +1098,7 @@ mod tests {
             identity_pub: String::new(), epoch: 0,
             sig: String::new(), blinded_pub: String::new(),
             client_auth: None,
+            pow: None,
         };
         // Epoch way in the past — well outside ±1 tolerance
         let signed = sign_descriptor(&id, d, current_epoch().saturating_sub(30));
@@ -1093,6 +1116,7 @@ mod tests {
             sig: String::new(), blinded_pub: String::new(),
             intro_node_id: String::new(),
             client_auth: None,
+            pow: None,
         };
         assert!(verify_descriptor(&d).is_err(),
             "unsigned descriptor must fail");
@@ -1119,6 +1143,7 @@ mod tests {
             sig: String::new(), blinded_pub: String::new(),
             intro_node_id: String::new(),
             client_auth: None,
+            pow: None,
         };
         let mut signed = sign_descriptor(&real, d, current_epoch());
 

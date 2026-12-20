@@ -93,9 +93,11 @@ pub const MAX_EFFORT: u32 = 10_000_000;
 
 /// How long a challenge stays valid.
 ///
-/// Long enough for a slow client to finish a high-effort solve; short enough
-/// that solutions can't be stockpiled in advance of an attack.
-pub const CHALLENGE_LIFETIME_SECS: u64 = 300;
+/// The seed travels in the service's descriptor, which is republished every
+/// 20 minutes and cached by clients, so it has to outlive a descriptor; Tor
+/// rotates its seed about every two hours for the same reason. Short enough
+/// that solutions can't be stockpiled long in advance of an attack.
+pub const CHALLENGE_LIFETIME_SECS: u64 = 2 * 3600;
 
 /// A service's advertised introduction parameters.
 ///
