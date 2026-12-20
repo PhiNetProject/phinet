@@ -279,18 +279,15 @@ impl PhiNode {
                                         .unwrap_or(false);
                                     drop(mgr);
                                     if let Some(m) = streams {
-                                        // Per-stream delivery and
-                                        // SENDME emission.
-                                        let result = m.with_stream(rc.stream_id, |s| {
+                                        // Deliver to the stream's reader. The
+                                        // stream SENDME is sent by the reader
+                                        // once it has consumed the cells
+                                        // (ExitStreamReader), not here: acking
+                                        // on arrival let the exit keep sending
+                                        // into a full buffer.
+                                        let _ = m.with_stream(rc.stream_id, |s| {
                                             s.on_data(&rc.data)
                                         }).await;
-                                        if let Some(Ok(true)) = result {
-                                            let _ = self.send_origin_relay(
-                                                cell.circ_id,
-                                                RelayCommand::SendMe,
-                                                Vec::new(),
-                                            ).await;
-                                        }
                                     }
                                     // Circuit-level SENDME. Uses
                                     // stream_id = 0 as the
@@ -1003,6 +1000,20 @@ impl PhiNode {
                 // a slot frees up. This means a slow client can
                 // backpressure the exit's TCP reads, which is exactly
                 // what flow control should do.
+                // The stream's own window first: the client acknowledges
+                // what its application has read, so a slow reader holds
+                // the exit back instead of overflowing its buffer.
+                loop {
+                    match streams.with_stream(stream_id, |s| s.try_consume_window()).await {
+                        Some(Ok(())) => break,
+                        Some(Err(_)) => tokio::time::sleep(
+                            std::time::Duration::from_millis(10)).await,
+                        None => {
+                            node.exit_writers.write().await.remove(&(cid, stream_id));
+                            return;
+                        }
+                    }
+                }
                 loop {
                     let ok = {
                         let mut mgr = node.circuits.write().await;
@@ -1157,6 +1168,24 @@ impl PhiNode {
             let mut w = w.lock().await;
             if let Err(e) = w.write_all(data).await {
                 debug!("exit data: write: {}", e);
+            } else {
+                drop(w);
+                // Acknowledge cells once they've reached the socket, so the
+                // client's stream window refills (tor-spec §7.4). Without
+                // this a client stopped after one window of upload.
+                let streams = {
+                    let mgr = self.circuits.read().await;
+                    mgr.relays.get(&(from_peer, cid)).map(|rc| Arc::clone(&rc.exit_streams))
+                };
+                let due = match streams {
+                    Some(m) => m.with_stream(stream_id, |s| s.note_delivered()).await.unwrap_or(false),
+                    None => false,
+                };
+                if due {
+                    self.send_backward_relay_stream(
+                        from_peer, cid, crate::circuit::RelayCommand::SendMe,
+                        stream_id, Vec::new()).await;
+                }
             }
         }
 
@@ -1595,11 +1624,17 @@ impl PhiNode {
             // congested, not just this stream, so all sibling streams
             // are equally blocked. This prevents one greedy stream
             // from monopolizing the circuit's downstream capacity.
-            {
+            let circ = {
                 let mut mgr = self.circuits.write().await;
                 let oc = mgr.origins.get_mut(&cid)
                     .ok_or_else(|| Error::Handshake("stream_write: circuit gone".into()))?;
-                oc.try_consume_circ_window()?;
+                oc.try_consume_circ_window()
+            };
+            if let Err(e) = circ {
+                // Nothing was sent, so the stream slot goes back; a caller
+                // that retries must not lose window to the attempt.
+                streams.with_stream(stream_id, |s| s.refund_window()).await;
+                return Err(e);
             }
 
             self.send_stream_relay(cid, stream_id, RelayCommand::Data, chunk.to_vec()).await?;

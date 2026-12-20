@@ -553,6 +553,8 @@ pub struct PhiNode {
     /// Wrapped in RwLock so operators (and integration tests) can
     /// adjust the policy at runtime without restarting.
     pub exit_policy: RwLock<crate::exit_policy::ExitPolicy>,
+    /// Exit circuits kept per stream-isolation key.
+    pub(crate) exit_circuits: exit_stream::ExitCircuits,
 
     pub high_security: bool,
 
@@ -749,6 +751,7 @@ impl PhiNode {
             },
             exit_writers:  ARwLock::new(HashMap::new()),
             exit_policy:   RwLock::new(crate::exit_policy::ExitPolicy::default()),
+            exit_circuits: Default::default(),
             high_security: false,
             shutdown:      Arc::new(tokio::sync::Notify::new()),
             shutdown_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -837,6 +840,7 @@ mod dht;       // DHT lookups, HS descriptor lookup, board
 mod api;       // public node API and circuit-building API
 mod hs;        // hidden-service / rendezvous API
 pub mod hs_stream; // long-lived bidirectional streams to hidden services
+pub mod exit_stream; // streams to the internet through exit relays
 mod hsdir_circ;  // descriptor publish and fetch through circuits
 mod maint;     // background maintenance loops
 
@@ -1229,6 +1233,100 @@ mod handshake_tests {
             if held > 0 { break; }
         }
         assert!(held >= 1, "exit should have injected the envelope into its mailbox");
+    }
+
+    /// A TCP service at 127.0.0.3 (not the relays' own 127.0.0.1) that
+    /// takes `up` bytes, then sends `down` bytes and closes.
+    async fn sink_then_source(up: usize, down: usize) -> (u16, tokio::task::JoinHandle<usize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.3:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut got = 0usize;
+            let mut buf = vec![0u8; 16 * 1024];
+            while got < up {
+                match s.read(&mut buf).await { Ok(0) | Err(_) => break, Ok(n) => got += n }
+            }
+            let data: Vec<u8> = (0..down).map(|i| (i % 251) as u8).collect();
+            let _ = s.write_all(&data).await;
+            let _ = s.shutdown().await;
+            got
+        });
+        (port, h)
+    }
+
+    async fn read_all(r: &mut exit_stream::ExitStreamReader, want: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        while out.len() < want {
+            match tokio::time::timeout(Duration::from_secs(30), r.recv()).await {
+                Ok(Some(c)) => out.extend_from_slice(&c),
+                _ => break,
+            }
+        }
+        out
+    }
+
+    /// More than a stream window (500 cells) each way: the exit acknowledges
+    /// uploaded cells, and the client acknowledges what its application has
+    /// read, so neither side stalls and nothing is dropped while a reader is
+    /// slow.
+    #[tokio::test]
+    async fn exit_streams_move_more_than_a_window_each_way() {
+        let a = node(7970);
+        let b = node(7971);
+        *b.exit_policy.write().unwrap() = crate::exit_policy::ExitPolicy::permissive();
+        link(&a, &b).await;
+        const UP: usize = 600 * 496;
+        const DOWN: usize = 800 * 496;
+        let (port, server) = sink_then_source(UP, DOWN).await;
+        let path = a.com_circuit_path(1).await;
+        let cid = Arc::clone(&a).build_circuit(path).await.unwrap();
+        let s = a.open_exit_stream(cid, &format!("127.0.0.3:{port}")).await.unwrap();
+        let (mut r, w) = s.split();
+        tokio::time::timeout(Duration::from_secs(60), w.send(&vec![7u8; UP])).await
+            .expect("upload stalled").unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(30), server).await.unwrap().unwrap(), UP);
+        // Let the download pile up before reading any of it.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let got = read_all(&mut r, DOWN).await;
+        assert_eq!(got.len(), DOWN, "download stopped short");
+        assert!(got.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8), "download corrupted");
+    }
+
+    /// Streams with one isolation key share a circuit; another key gets its
+    /// own, so an exit can't tie the two together.
+    #[tokio::test]
+    async fn exit_circuits_are_kept_per_isolation_key() {
+        let client = node(7975);
+        let relays: Vec<Arc<PhiNode>> = (0..4).map(|i| node(7976 + i)).collect();
+        for r in &relays {
+            *r.exit_policy.write().unwrap() = crate::exit_policy::ExitPolicy::permissive();
+        }
+        let mut all = vec![Arc::clone(&client)];
+        all.extend(relays.iter().cloned());
+        full_mesh(&all).await;
+        let mut consensus = consensus_of(&relays);
+        for p in &mut consensus.peers { p.exit_policy_summary = "default".into(); }
+        *client.cached_consensus.write().await = Some(consensus);
+
+        let mut cids = Vec::new();
+        for key in ["app-a", "app-a", "app-b"] {
+            let (port, server) = sink_then_source(5, 3).await;
+            let mut s = None;
+            for _ in 0..4 {
+                if let Ok(x) = client.exit_connect("127.0.0.3", port, key).await { s = Some(x); break; }
+            }
+            let (mut r, w) = s.expect("exit stream").split();
+            w.send(b"hello").await.unwrap();
+            assert_eq!(read_all(&mut r, 3).await, [0, 1, 2]);
+            let _ = server.await;
+            cids.push(client.exit_circuits.lock().unwrap()[key].cid);
+        }
+        assert_eq!(cids[0], cids[1], "same key, same circuit");
+        assert_ne!(cids[0], cids[2], "another key gets its own circuit");
+        // Port 25 is outside every exit's default policy.
+        assert!(client.exit_connect("127.0.0.3", 25, "app-c").await.is_err());
     }
 
     /// Consensus-driven topology: a node that has a consensus listing a

@@ -200,7 +200,9 @@ impl PhiNode {
             node_id_hex:    hex::encode(node_id),
             host, port, static_pub_hex, flags,
             bandwidth_kbs:  1000,
-            exit_policy_summary: String::new(),
+            // Every relay here has the EXIT flag; say what it accepts, or no
+            // client could pick it for a stream.
+            exit_policy_summary: "default".into(),
         };
         let mut peers: Vec<PeerEntry> = peers.iter()
             .map(|p| entry(p.node_id, p.host.clone(), p.port, p.static_pub.clone()))

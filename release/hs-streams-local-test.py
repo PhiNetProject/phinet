@@ -66,9 +66,9 @@ try:
     time.sleep(3)
     t=time.time(); r = ctl(7, homes[7], "hs_fetch", hs_id=hs, path="/")
     print("control: page fetch status", r.get("status"), f"{time.time()-t:.1f}s", flush=True)
-    # refusals that need no network
-    s, code = socks("1.2.3.4", 80); print("raw IP ->", code); s.close()
-    s, code = socks("example.com", 80); print("example.com ->", code); s.close()
+    # refusals that need no network (other names go out through an exit now)
+    s, code = socks("abc.phinet", 80); print("malformed .phinet ->", code); s.close()
+    assert code == 2
     t0 = time.time()
     for attempt in range(6):
         s, code = socks(hs + ".phinet", 37372)

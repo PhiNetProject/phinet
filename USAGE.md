@@ -405,12 +405,24 @@ phinet-daemon --port 7700 --socks-port 9150
 curl --socks5-hostname 127.0.0.1:9150 http://<hs_id>.phinet:37372/
 ```
 
-The proxy listens on 127.0.0.1 only and accepts only `CONNECT` to
-`<hs_id>.phinet:<port>` (64-hex ids, or legacy 40-hex). Raw IP addresses and
-other names are refused, so a misconfigured application cannot leak a
-clearnet connection through it. SOCKS reply codes: 0 connected, 2 not a
-.phinet name, 4 hidden service not found, 5 refused (no listener on that
-port), 1 other failure (circuits could not be built after 4 attempts).
+The proxy listens on 127.0.0.1 only. `CONNECT` to `<address>.phinet:<port>`
+opens a hidden-service stream. Any other name or IP address goes out through
+an exit relay on a 3-hop circuit, as with Tor's SOCKS port: nothing is
+connected directly from your machine, and the exit, not your address, is
+what the destination sees. Pass names with `--socks5-hostname` (not
+`--socks5`) so the exit resolves them and your machine never asks its own
+DNS. A malformed `.phinet` name is refused rather than sent to an exit.
+
+Streams are isolated like Tor's IsolateClientAddr and IsolateSOCKSAuth:
+streams from one application with one SOCKS username and password share a
+circuit for up to 10 minutes; a different username (`curl --proxy-user`)
+gets a different circuit, so an exit can't tie the two together. Exits are
+picked from relays whose consensus exit policy accepts the port.
+
+SOCKS reply codes: 0 connected, 2 refused (a malformed `.phinet` name, or no
+exit accepts that port), 4 hidden service not found or the exit couldn't
+reach the destination, 5 refused (no listener on that hidden-service port),
+1 other failure (circuits could not be built after 4 attempts).
 
 Library API (`phinet_core::node::hs_stream`): `listen_hs_streams(port)`,
 `hs_connect(descriptor, secrets, consensus, port)`, and `HsStream` with

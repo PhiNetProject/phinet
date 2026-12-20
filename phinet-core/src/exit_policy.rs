@@ -170,6 +170,31 @@ impl ExitPolicy {
     }
 }
 
+/// Does an exit whose consensus summary is `summary` accept `port`?
+///
+/// Summaries are `default` (this module's default policy: everything but
+/// `DEFAULT_BLOCKED_PORTS`), or Tor's microdescriptor form `accept 80,443`
+/// / `reject 25,1-21` (a `*:` before the ports is allowed). Anything else,
+/// including an empty summary, accepts nothing, so a client never picks an
+/// exit it can't tell will carry the stream.
+pub fn summary_allows(summary: &str, port: u16) -> bool {
+    let s = summary.trim();
+    if s == "default" { return !DEFAULT_BLOCKED_PORTS.contains(&port); }
+    let (accept, list) = if let Some(r) = s.strip_prefix("accept ") { (true, r) }
+        else if let Some(r) = s.strip_prefix("reject ") { (false, r) }
+        else { return false };
+    let list = list.trim().trim_start_matches("*:");
+    let listed = list.split(',').any(|r| {
+        let r = r.trim();
+        if r == "*" { return true; }
+        match r.split_once('-') {
+            Some((a, b)) => matches!((a.parse::<u16>(), b.parse::<u16>()), (Ok(a), Ok(b)) if a <= port && port <= b),
+            None => r.parse::<u16>() == Ok(port),
+        }
+    });
+    listed == accept
+}
+
 /// True if `ip` is loopback, link-local, multicast, broadcast,
 /// private (RFC1918/ULA), or otherwise reserved. Covers both v4 and v6.
 pub fn is_private(ip: &IpAddr) -> bool {
@@ -229,6 +254,20 @@ fn is_private_v6(ip: &Ipv6Addr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn summaries_say_which_ports_an_exit_takes() {
+        assert!(summary_allows("default", 443));
+        assert!(!summary_allows("default", 25));
+        assert!(summary_allows("accept 80,443", 443));
+        assert!(!summary_allows("accept 80,443", 8080));
+        assert!(summary_allows("accept *:443", 443));
+        assert!(summary_allows("accept 1-1024", 22));
+        assert!(!summary_allows("reject 25,1-21", 21));
+        assert!(summary_allows("reject 25,1-21", 443));
+        assert!(!summary_allows("", 443), "an exit that says nothing isn't picked");
+        assert!(!summary_allows("garbage", 443));
+    }
+
     use super::*;
     use std::net::{SocketAddr, IpAddr, Ipv4Addr, Ipv6Addr};
 
