@@ -88,7 +88,7 @@ Notes on the flags:
 - **`--trusted-authority`** ×3 — the keys whose signatures make a consensus
   valid. Same three everywhere. A relay that trusts different authorities than
   the rest of the network will reject the consensus and never build circuits.
-- **`--dos-protection on`** — enables the introduction defences.
+- **`--dos-protection on`** — per-address circuit and connection limits. On by default now; `--dos-protection off` turns them off.
 - **No authority flags** — a plain relay never runs vote/merge/combine. Those
   stay on your three authority boxes only. Don't add the bwscanner timers here.
 

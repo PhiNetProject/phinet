@@ -642,6 +642,19 @@ async fn handle_consensus_http(stream: TcpStream, node: Arc<PhiNode>) -> Result<
 // directory at mode 0600, so the barrier is filesystem permissions rather
 // than a hope that nothing else is listening.
 
+/// Relay DoS limits are on unless the operator turns them off.
+const DOS_PROTECTION_DEFAULT: bool = true;
+
+/// `on`/`off` (also `true`/`false`, `1`/`0`); `None` for anything else,
+/// so a following flag isn't swallowed as the value.
+fn parse_on_off(v: Option<&str>) -> Option<bool> {
+    match v? {
+        "on" | "true" | "1"  => Some(true),
+        "off" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 static COOKIE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn control_cookie_path() -> std::path::PathBuf {
@@ -1664,7 +1677,9 @@ async fn main() -> Result<()> {
     let mut testnet       = false;
     let mut trusted_auths = Vec::<[u8; 32]>::new();
     let mut family: String = String::new();
-    let mut dos_protection = false;
+    // On by default, as Tor's relay DoS defences are (dos-spec). Loopback
+    // and consensus relays are exempt, so a local testnet isn't throttled.
+    let mut dos_protection = DOS_PROTECTION_DEFAULT;
     let mut consensus_urls: Vec<String> = Vec::new();
     let mut consensus_path: Option<String> = None;
     // Pluggable transport (obfs4 / meek / snowflake) options.
@@ -1770,11 +1785,13 @@ async fn main() -> Result<()> {
 
             // URL of an HTTPS-served consensus document. The daemon
             // periodically fetches this, verifies the signatures
-            // Turn on per-address rate limiting. Recommended for any relay
-            // reachable from the internet; off by default so a testnet
-            // doesn't silently throttle itself.
+            // Per-address rate limiting: on unless `--dos-protection off`.
+            // A bare `--dos-protection` or `on` keeps it on.
             "--dos-protection" => {
-                dos_protection = true;
+                match parse_on_off(args.get(i+1).map(|s| s.as_str())) {
+                    Some(v) => { dos_protection = v; i += 1; }
+                    None => dos_protection = true,
+                }
             }
 
             // Operator family label. Set the same value on every relay you
@@ -1891,6 +1908,9 @@ async fn main() -> Result<()> {
                (consensus relays and loopback exempt)",
               phinet_core::dos::MAX_CIRCUITS_PER_MIN, phinet_core::dos::MAX_CONNS_PER_IP);
         node.set_dos_protection(true);
+    } else {
+        warn!("DoS protection off (--dos-protection off): any address can open \
+               unlimited circuits and connections");
     }
 
     // Pluggable transport: if requested, spawn the PT managed proxy and
@@ -2198,4 +2218,18 @@ fn print_banner(node: &Arc<PhiNode>, ctl_port: u16) {
         ctl_port,
         sites_dir().display(),
     );
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+
+    #[test]
+    fn dos_protection_is_on_unless_turned_off() {
+        assert!(DOS_PROTECTION_DEFAULT);
+        assert_eq!(parse_on_off(Some("off")), Some(false));
+        assert_eq!(parse_on_off(Some("on")), Some(true));
+        assert_eq!(parse_on_off(Some("--family")), None, "a following flag isn't a value");
+        assert_eq!(parse_on_off(None), None);
+    }
 }
