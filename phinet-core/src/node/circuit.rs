@@ -451,6 +451,11 @@ impl PhiNode {
                                             let linked = self.peers.read().await
                                                 .contains_key(&next.node_id);
                                             if !linked {
+                                                if let Err(e) = self.extend_target_allowed(&next).await {
+                                                    warn!("extend: refusing to dial {}:{}: {} \
+                                                           — dropping", next.host, next.port, e);
+                                                    return;
+                                                }
                                                 let host = next.host.clone();
                                                 let port = next.port;
                                                 // connect_boxed, not connect:
@@ -891,10 +896,31 @@ impl PhiNode {
             return;
         }
 
+        // Resolve and apply the policy to every address *before* connecting,
+        // so nothing reaches a refused address (or this relay itself).
+        let own: Vec<std::net::IpAddr> = self.host.parse().into_iter()
+            .filter(|ip: &std::net::IpAddr| !ip.is_unspecified())
+            .collect();
+        let policy = self.exit_policy.read().unwrap().clone();
+        let addrs = match policy.resolve_allowed(&target, &own).await {
+            Ok(a) => a,
+            Err(crate::exit_policy::ExitRefusal::Policy) => {
+                debug!("exit policy rejected after resolve: {}", target);
+                self.send_exit_end(from_peer, cid, stream_id,
+                    crate::stream::EndReason::ExitPolicy).await;
+                return;
+            }
+            Err(crate::exit_policy::ExitRefusal::Unresolvable) => {
+                self.send_exit_end(from_peer, cid, stream_id,
+                    crate::stream::EndReason::Unreachable).await;
+                return;
+            }
+        };
+
         // Try to connect
         let tcp = match tokio::time::timeout(
             Duration::from_secs(15),
-            tokio::net::TcpStream::connect(&target),
+            tokio::net::TcpStream::connect(&addrs[..]),
         ).await {
             Ok(Ok(t))  => t,
             Ok(Err(e)) => {

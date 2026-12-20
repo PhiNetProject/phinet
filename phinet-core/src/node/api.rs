@@ -60,6 +60,32 @@ impl PhiNode {
         }
     }
 
+    /// May this relay open a new link to `next` to extend a circuit?
+    ///
+    /// Only to a relay listed in the signed consensus, and only at public
+    /// addresses. Otherwise any client could use a relay to reach hosts on
+    /// its private network or loopback, or to scan arbitrary addresses
+    /// (Tor: ExtendAllowPrivateAddresses 0). An isolated `--testnet` runs on
+    /// private addresses with no consensus, so it is exempt.
+    pub(super) async fn extend_target_allowed(
+        &self,
+        next: &crate::circuit::LinkSpec,
+    ) -> std::result::Result<(), String> {
+        if self.unsigned_testnet.load(Ordering::Relaxed) { return Ok(()); }
+        if !self.is_consensus_relay(&next.node_id).await {
+            return Err("target is not a relay in the consensus".into());
+        }
+        let addrs: Vec<std::net::SocketAddr> =
+            match tokio::net::lookup_host((next.host.as_str(), next.port)).await {
+                Ok(a) => a.collect(),
+                Err(e) => return Err(format!("cannot resolve {}: {e}", next.host)),
+            };
+        if addrs.is_empty() || addrs.iter().any(|a| crate::exit_policy::is_private(&a.ip())) {
+            return Err(format!("{} is not a public address", next.host));
+        }
+        Ok(())
+    }
+
     /// Live link read-tasks. Should always equal `all_peers().len()`; a
     /// standing excess means a socket is open that no peer entry owns.
     pub fn live_link_count(&self) -> usize {

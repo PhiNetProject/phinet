@@ -1857,6 +1857,65 @@ mod handshake_tests {
         assert!(err.to_string().contains("no usable primary guard"), "{err}");
     }
 
+    /// An exit must not even open a TCP connection to a private or loopback
+    /// address, including one hidden behind a hostname. Checking after
+    /// connect still lets the SYN and handshake reach the private service.
+    #[tokio::test]
+    async fn exit_never_connects_to_private_addresses() {
+        let exit = node(7660);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        {
+            let hits = Arc::clone(&hits);
+            tokio::spawn(async move {
+                while listener.accept().await.is_ok() {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+        for target in [format!("localhost:{port}"), format!("127.0.0.1:{port}")] {
+            let mut data = target.clone().into_bytes();
+            data.push(0);
+            Arc::clone(&exit).handle_exit_begin(
+                [9u8; 32], crate::circuit::CircuitId(1), 1, &data).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0,
+            "the exit reached a loopback listener before refusing");
+    }
+
+    /// A relay extends only to consensus relays at public addresses, unless
+    /// it is an isolated testnet.
+    #[tokio::test]
+    async fn extend_targets_must_be_public_consensus_relays() {
+        use crate::directory::{ConsensusDocument, PeerEntry, PeerFlags};
+        let relay = node(7661);
+        let listed = |id: u8, host: &str| PeerEntry {
+            node_id_hex: hex::encode([id; 32]), host: host.into(), port: 9001,
+            static_pub_hex: "00".repeat(32), flags: PeerFlags::RUNNING.bits(),
+            bandwidth_kbs: 1, exit_policy_summary: String::new(), family: String::new(),
+        };
+        *relay.cached_consensus.write().await = Some(ConsensusDocument {
+            network_id: "t".into(), shared_random: String::new(), srv_commitments: vec![],
+            valid_after: 0, valid_until: u64::MAX, signatures: vec![],
+            peers: vec![listed(1, "9.9.9.9"), listed(2, "127.0.0.1"), listed(3, "10.1.2.3")],
+        });
+        let spec = |id: u8, host: &str| crate::circuit::LinkSpec {
+            host: host.into(), port: 9001, node_id: [id; 32], static_pub: [0; 32],
+        };
+        assert!(relay.extend_target_allowed(&spec(1, "9.9.9.9")).await.is_ok());
+        assert!(relay.extend_target_allowed(&spec(2, "127.0.0.1")).await.is_err(),
+            "loopback target must be refused");
+        assert!(relay.extend_target_allowed(&spec(3, "10.1.2.3")).await.is_err(),
+            "private target must be refused");
+        assert!(relay.extend_target_allowed(&spec(4, "9.9.9.9")).await.is_err(),
+            "unlisted node must be refused");
+        relay.unsigned_testnet.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(relay.extend_target_allowed(&spec(2, "127.0.0.1")).await.is_ok(),
+            "an isolated testnet runs on private addresses");
+    }
+
     /// A response larger than a single relay cell (RELAY_DATA_MAX = 496
     /// bytes) must be chunked by the HS and reassembled by the client.
     /// We serve a body well over that limit and check every byte comes

@@ -60,6 +60,7 @@ pub enum Decision {
 /// Exit policy state. Default constructor builds a reasonable
 /// restrictive policy. Operators who want a different stance can
 /// edit the blocked_ports list.
+#[derive(Debug, Clone)]
 pub struct ExitPolicy {
     pub blocked_ports: Vec<u16>,
     /// If true (default), refuse any connection to a private/reserved
@@ -130,6 +131,42 @@ impl ExitPolicy {
             return Decision::Reject;
         }
         Decision::Accept
+    }
+}
+
+/// Why an exit won't open a stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitRefusal {
+    /// The name didn't resolve, or resolved to nothing.
+    Unresolvable,
+    /// Every address it resolved to is one this policy refuses.
+    Policy,
+}
+
+impl ExitPolicy {
+    /// Resolve `target` ("host:port") and keep only the addresses this exit
+    /// may connect to: allowed by the policy and not one of the relay's own
+    /// addresses (`own`).
+    ///
+    /// Done before connecting, never after. Checking the peer address once
+    /// the TCP connection is up means the SYN, and the handshake with
+    /// whatever listens there, has already reached a loopback or private
+    /// service by the time the stream is refused.
+    pub async fn resolve_allowed(
+        &self,
+        target: &str,
+        own: &[IpAddr],
+    ) -> std::result::Result<Vec<SocketAddr>, ExitRefusal> {
+        let addrs: Vec<SocketAddr> = match tokio::net::lookup_host(target).await {
+            Ok(a) => a.collect(),
+            Err(_) => return Err(ExitRefusal::Unresolvable),
+        };
+        if addrs.is_empty() { return Err(ExitRefusal::Unresolvable); }
+        let ok: Vec<SocketAddr> = addrs.into_iter()
+            .filter(|a| self.check_post_resolve(a) == Decision::Accept)
+            .filter(|a| !own.contains(&a.ip()))
+            .collect();
+        if ok.is_empty() { Err(ExitRefusal::Policy) } else { Ok(ok) }
     }
 }
 
